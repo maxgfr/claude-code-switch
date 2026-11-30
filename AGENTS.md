@@ -339,13 +339,34 @@ config.
   flag-or-config value, and it is what `relaunch_line` (status) and `doctor_relaunch` show — status
   must not report a nested default as the user's config. The line adds a dim note when the two differ
 
-## Nested mode (ccs run by a Claude Code session)
+## Nested mode (ccs run by an agent session: Claude Code, Codex, OpenCode)
 
-- Claude Code exports `CLAUDECODE=1` to the commands it runs. An agent driving ccs fans out
+- Each agent marks the environment of the commands it runs. An agent driving ccs fans out
   `ccs with <p>[/<model>] -p … --output-format json`, often in parallel, and three defaults that
-  suit a person at a terminal stall it. `is_nested` is the single test: `CCS_NESTED=0|off|false|no`
-  never, `1|on|true|yes` always (scripts, CI), otherwise `CLAUDECODE` non-empty and not `0`.
-  Nothing is persisted; it is read from the environment at every call
+  suit a person at a terminal stall it. `is_nested` is the single test, and it is a call to
+  `nested_detect`: `CCS_NESTED=0|off|false|no` never, `1|on|true|yes` always (scripts, CI),
+  otherwise nested when **any** marker below is non-empty and not `0`. Nothing is persisted; it is
+  read from the environment at every call
+- Markers, measured in the environment of the commands each agent runs (issue #24):
+
+  | agent | markers ccs reads | also present, ignored |
+  |---|---|---|
+  | Claude Code 2.1.332 | `CLAUDECODE=1`, `AI_AGENT=claude-code_2-1-332_agent` | |
+  | OpenCode 2.4.2 | `OPENCODE=1`, `AI_AGENT=opencode` | `AGENT=1`, `OPENCODE_SESSION_ID` |
+  | Codex CLI 0.172.0 | `CODEX_THREAD_ID`, `CODEX_CI=1` (no `AI_AGENT`) | `CODEX_SESSION_ID` |
+
+  `AI_AGENT` is the shared convention, so an agent ccs does not know by name still counts.
+  **Never `AGENT`**: OpenCode sets it, but the name is far too common for "set" to mean an agent
+  started us. **Never `CI`**: a plain CI job is not an agent session, and it would switch relaunch
+  and auto sync off under every CI-driven launch. Scripts that want nested mode in CI say
+  `CCS_NESTED=1`
+- **`nested_detect` sets two globals** — `NESTED_AGENT` (`Claude Code`, `OpenCode`, `Codex`,
+  `an agent (AI_AGENT=<value>)` or `CCS_NESTED=<value>`) and `NESTED_MARKER` (`CLAUDECODE is set`,
+  `AI_AGENT=<value>`…) — without a subshell, so `doctor_nested` reads both. `nested_agent` prints
+  the first, for `relaunch_line` (`nested under OpenCode`). A known `AI_AGENT` prefix
+  (`claude-code`, `opencode`, `codex`) maps to the agent's name; the dedicated variables are
+  checked first. The `AI_AGENT` value is only ever compared in a `case` and printed through `%s`,
+  never evaluated
 - **Fast 429s.** `launch_prepare` sets `NESTED_RETRIES=$NESTED_MAX_RETRIES` (3) unless the caller's
   `CLAUDE_CODE_MAX_RETRIES` is non-empty, and the four launch sites (vanilla, native, third-party,
   Anthropic) append `${NESTED_RETRIES:+"CLAUDE_CODE_MAX_RETRIES=$NESTED_RETRIES"}` to their env
@@ -362,10 +383,15 @@ config.
 - **Quiet by design.** No extra stderr line: the launch banner, already on stderr, gains `nested`
   in its parenthesis (`(131K context, nested)`, `(native login, nested)`) and that is all. An
   agent reads stdout; a person reading its stderr still sees why the defaults differ.
-  `doctor_nested` prints one `ok` line, only when nested
-- `test.sh` unsets `CLAUDECODE`, `CCS_NESTED` and `CLAUDE_CODE_MAX_RETRIES` at the top — the suite
-  is routinely run from inside Claude Code, which would otherwise turn relaunch and auto sync off
-  under the tests that check them. The `[nested mode: …]` sections set them per command
+  `doctor_nested` prints one `ok` line, only when nested, naming the agent and the marker
+  (`nested launch (Codex: CODEX_THREAD_ID is set)`); `relaunch_line` names the agent when it
+  reports a configured relaunch that this launch skips
+- `test.sh` unsets every marker (`CLAUDECODE`, `OPENCODE`, `CODEX_THREAD_ID`, `CODEX_CI`,
+  `AI_AGENT`), `CCS_NESTED` and `CLAUDE_CODE_MAX_RETRIES` at the top — the suite is routinely run
+  from inside an agent, which would otherwise turn relaunch and auto sync off under the tests that
+  check them. The `[nested mode: …]` sections set them per command, check each marker alone, that
+  `OPENCODE=0` / `CODEX_CI=0` / `AGENT=1` / `CI=true` are not nested, and that `CCS_NESTED=0`
+  beats every marker at once
 
 ## Config sync (`ccs sync`)
 

@@ -2,11 +2,13 @@
 # test.sh — Integration tests for ccs
 set -eu
 
-# The suite is often run from inside a Claude Code session, which exports
-# CLAUDECODE=1 and puts every launch in nested mode (no relaunch, no auto
-# sync, CLAUDE_CODE_MAX_RETRIES injected). Start from a plain terminal's
+# The suite is often run from inside an agent session — Claude Code exports
+# CLAUDECODE=1, OpenCode OPENCODE=1, Codex CODEX_THREAD_ID / CODEX_CI, and
+# AI_AGENT is shared — which puts every launch in nested mode (no relaunch, no
+# auto sync, CLAUDE_CODE_MAX_RETRIES injected). Start from a plain terminal's
 # environment; [nested mode] sets these per command.
-unset CLAUDECODE CCS_NESTED CLAUDE_CODE_MAX_RETRIES
+unset CLAUDECODE OPENCODE CODEX_THREAD_ID CODEX_CI AI_AGENT \
+    CCS_NESTED CLAUDE_CODE_MAX_RETRIES
 
 CCS="$(cd "$(dirname "$0")" && pwd)/ccs"
 PASS=0
@@ -3271,7 +3273,7 @@ done
 rm -rf "$OUT_SHIM"
 teardown
 
-# --- Nested mode: ccs run by a Claude Code session (CLAUDECODE=1) ----------
+# --- Nested mode: ccs run by an agent session (Claude Code, Codex, OpenCode) -
 printf '\033[1m[nested mode: fast 429s]\033[0m\n'
 setup
 set_all_keys "test-key-123"
@@ -3302,6 +3304,25 @@ out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 CCS_NESTED=0 "$CCS" -p hi 2>/dev/null)
 assert_contains "CCS_NESTED=0 turns detection off" "NO_RETRIES" "$out"
 out=$(PATH="$SHIM_DIR:$PATH" CCS_NESTED=1 "$CCS" -p hi 2>/dev/null)
 assert_contains "CCS_NESTED=1 forces it without CLAUDECODE" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+# Codex and OpenCode run ccs the same way, with their own markers
+for marker in OPENCODE=1 CODEX_THREAD_ID=x CODEX_CI=1 AI_AGENT=opencode \
+    AI_AGENT=claude-code_2-1-332_agent "AI_AGENT=some agent;\$(x)"; do
+    out=$(env PATH="$SHIM_DIR:$PATH" "$marker" "$CCS" -p hi 2>/dev/null)
+    assert_contains "$marker alone is nested" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+    out=$(env PATH="$SHIM_DIR:$PATH" "$marker" CCS_NESTED=0 "$CCS" -p hi 2>/dev/null)
+    assert_contains "CCS_NESTED=0 beats $marker" "NO_RETRIES" "$out"
+done
+out=$(PATH="$SHIM_DIR:$PATH" OPENCODE=1 "$CCS" with claude -p hi 2>/dev/null)
+assert_contains "OPENCODE=1: the native login too" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+for marker in OPENCODE=0 CODEX_CI=0 CODEX_THREAD_ID= AI_AGENT=0 AGENT=1 CI=true; do
+    out=$(env PATH="$SHIM_DIR:$PATH" "$marker" "$CCS" -p hi 2>/dev/null)
+    assert_contains "$marker alone is not nested" "NO_RETRIES" "$out"
+done
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 OPENCODE=1 CODEX_THREAD_ID=x CODEX_CI=1 \
+    AI_AGENT=opencode CCS_NESTED=0 "$CCS" -p hi 2>/dev/null)
+assert_contains "CCS_NESTED=0 beats every marker at once" "NO_RETRIES" "$out"
+err=$(PATH="$SHIM_DIR:$PATH" CODEX_CI=1 "$CCS" -p hi 2>&1 >/dev/null)
+assert_contains "the banner says nested under Codex too" "nested)" "$err"
 err=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" -p hi 2>&1 >/dev/null)
 assert_contains "the banner says nested" "nested)" "$err"
 assert_eq "and stderr is that one line" "1" "$(printf '%s\n' "$err" | grep -c .)"
@@ -3339,15 +3360,43 @@ assert_contains "--relaunch still wins" "RESUMED:--continue -p hi" "$out"
 rm -f "$RL_DIR/ran"
 out=$(PATH="$RL_DIR:$PATH" CLAUDECODE=1 CCS_NESTED=0 CCS_RELAUNCH_NOW="$RL_NOW_0110" "$CCS" -p hi 2>&1)
 assert_contains "CCS_NESTED=0 keeps the configured relaunch" "RESUMED:--continue -p hi" "$out"
+rm -f "$RL_DIR/ran"
+out=$(PATH="$RL_DIR:$PATH" CODEX_THREAD_ID=x CCS_RELAUNCH_NOW="$RL_NOW_0110" "$CCS" -p hi 2>&1 || true)
+assert_not_contains "Codex: relaunch=on is skipped too" "RESUMED" "$out"
+assert_not_contains "Codex: no wait either" "relaunching at" "$out"
+rm -f "$RL_DIR/ran"
+out=$(PATH="$RL_DIR:$PATH" OPENCODE=1 CCS_RELAUNCH_NOW="$RL_NOW_0110" "$CCS" -p hi 2>&1 || true)
+assert_not_contains "OpenCode: relaunch=on is skipped too" "RESUMED" "$out"
+rm -f "$RL_DIR/ran"
+out=$(PATH="$RL_DIR:$PATH" AGENT=1 CI=true CCS_RELAUNCH_NOW="$RL_NOW_0110" "$CCS" -p hi 2>&1)
+assert_contains "AGENT=1 and CI=true keep the configured relaunch" "RESUMED:--continue -p hi" "$out"
 rm -rf "$RL_DIR"
 out=$(CLAUDECODE=1 "$CCS" relaunch status)
 assert_contains "relaunch status still reports the config" "Relaunch:  on" "$out"
-assert_contains "and that nested launches skip it" "nested" "$out"
+assert_contains "and that nested launches skip it" "nested under Claude Code" "$out"
 assert_contains "ccs status too" "Relaunch:  on" "$(CLAUDECODE=1 "$CCS" status)"
 assert_not_contains "not nested: no such note" "nested" "$("$CCS" relaunch status)"
+assert_contains "status names OpenCode" "nested under OpenCode" "$(OPENCODE=1 "$CCS" status)"
+assert_contains "status names Codex" "nested under Codex" "$(CODEX_CI=1 "$CCS" status)"
+assert_contains "status names an AI_AGENT it does not know" \
+    "nested under an agent (AI_AGENT=other)" "$(AI_AGENT=other "$CCS" relaunch status)"
+assert_contains "status names a forced nested mode" "nested (CCS_NESTED=1)" \
+    "$(CCS_NESTED=1 "$CCS" relaunch status)"
 out=$(CLAUDECODE=1 "$CCS" doctor 2>&1 || true)
 assert_contains "doctor reports the configured relaunch" "relaunch on" "$out"
-assert_contains "and the nested defaults" "nested launch (CLAUDECODE is set)" "$out"
+assert_contains "and the nested defaults" "nested launch (Claude Code: CLAUDECODE is set)" "$out"
+assert_contains "doctor names OpenCode" "nested launch (OpenCode: OPENCODE is set)" \
+    "$(OPENCODE=1 "$CCS" doctor 2>&1 || true)"
+assert_contains "doctor names Codex by its thread id" "nested launch (Codex: CODEX_THREAD_ID is set)" \
+    "$(CODEX_THREAD_ID=x "$CCS" doctor 2>&1 || true)"
+assert_contains "doctor names Codex by CODEX_CI" "nested launch (Codex: CODEX_CI is set)" \
+    "$(CODEX_CI=1 "$CCS" doctor 2>&1 || true)"
+assert_contains "doctor reads a known AI_AGENT" \
+    "nested launch (OpenCode: AI_AGENT=opencode)" "$(AI_AGENT=opencode "$CCS" doctor 2>&1 || true)"
+assert_contains "doctor shows an unknown AI_AGENT raw" \
+    "nested launch (an agent (AI_AGENT=x;\$(y))):" "$(AI_AGENT="x;\$(y)" "$CCS" doctor 2>&1 || true)"
+assert_not_contains "AGENT and CI: doctor says nothing of nesting" "nested launch" \
+    "$(AGENT=1 CI=true "$CCS" doctor 2>&1 || true)"
 out=$(CCS_NESTED=1 CLAUDE_CODE_MAX_RETRIES=5 "$CCS" doctor 2>&1 || true)
 assert_contains "doctor names a forced nested mode" "nested launch (CCS_NESTED=1)" "$out"
 assert_contains "and the caller's retry count" "CLAUDE_CODE_MAX_RETRIES=5" "$out"
@@ -3380,6 +3429,12 @@ CLAUDECODE=1 "$CCS" sync push >/dev/null 2>&1
 after_push=$(remote_commits)
 assert_eq "an explicit sync push still runs when nested" "true" \
     "$([ "$after_push" -gt "$before" ] && echo true || echo false)"
+printf '# opencode\n' >> "$CLAUDE_HOME/CLAUDE.md"
+out=$(PATH="$SHIM_DIR:$PATH" OPENCODE=1 "$CCS" launch 2>&1)
+assert_contains "OpenCode: a nested launch still runs claude" "CLAUDE_RAN" "$out"
+assert_eq "OpenCode: without an auto sync" "$after_push" "$(remote_commits)"
+out=$(PATH="$SHIM_DIR:$PATH" CODEX_CI=1 "$CCS" launch 2>&1)
+assert_eq "Codex: without an auto sync" "$after_push" "$(remote_commits)"
 printf '# changed\n' >> "$CLAUDE_HOME/CLAUDE.md"
 out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 CCS_NESTED=0 "$CCS" launch 2>&1)
 assert_contains "CCS_NESTED=0: claude runs" "CLAUDE_RAN" "$out"
