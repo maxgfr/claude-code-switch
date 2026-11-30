@@ -2,6 +2,12 @@
 # test.sh — Integration tests for ccs
 set -eu
 
+# The suite is often run from inside a Claude Code session, which exports
+# CLAUDECODE=1 and puts every launch in nested mode (no relaunch, no auto
+# sync, CLAUDE_CODE_MAX_RETRIES injected). Start from a plain terminal's
+# environment; [nested mode] sets these per command.
+unset CLAUDECODE CCS_NESTED CLAUDE_CODE_MAX_RETRIES
+
 CCS="$(cd "$(dirname "$0")" && pwd)/ccs"
 PASS=0
 FAIL=0
@@ -3155,6 +3161,124 @@ for form in "-p" "launch -p" "with deepseek -p" "--relaunch -p"; do
     assert_contains "ccs $form: the banner is on stderr" "Launching claude with" "$(cat "$ERRF")"
 done
 rm -rf "$OUT_SHIM"
+teardown
+
+# --- Nested mode: ccs run by a Claude Code session (CLAUDECODE=1) ----------
+printf '\033[1m[nested mode: fast 429s]\033[0m\n'
+setup
+set_all_keys "test-key-123"
+"$CCS" use zai >/dev/null 2>&1
+SHIM_DIR=$(mktemp -d)
+printf '#!/bin/sh\necho "CLAUDE_ARGV:$*"\nenv | grep -E "^CLAUDE_CODE_MAX_RETRIES=" || echo NO_RETRIES\n' \
+    > "$SHIM_DIR/claude"
+chmod +x "$SHIM_DIR/claude"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" -p hi 2>/dev/null)
+assert_contains "third-party: a nested launch retries 3 times" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+assert_contains "and claude still gets its arguments" "CLAUDE_ARGV:-p hi" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" with deepseek -p hi 2>/dev/null)
+assert_contains "ccs with: same" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" with anthropic -p hi 2>/dev/null)
+assert_contains "anthropic: same" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" with claude -p hi 2>/dev/null)
+assert_contains "native login: same, despite the scrub" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 CLAUDE_CODE_MAX_RETRIES=7 "$CCS" -p hi 2>/dev/null)
+assert_contains "the caller's own value is kept" "CLAUDE_CODE_MAX_RETRIES=7" "$out"
+assert_not_contains "and not overridden" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 CLAUDE_CODE_MAX_RETRIES=7 "$CCS" with claude 2>/dev/null)
+assert_contains "the native login keeps it too" "CLAUDE_CODE_MAX_RETRIES=7" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" "$CCS" -p hi 2>/dev/null)
+assert_contains "not nested: nothing injected" "NO_RETRIES" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=0 "$CCS" -p hi 2>/dev/null)
+assert_contains "CLAUDECODE=0 is not nested" "NO_RETRIES" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 CCS_NESTED=0 "$CCS" -p hi 2>/dev/null)
+assert_contains "CCS_NESTED=0 turns detection off" "NO_RETRIES" "$out"
+out=$(PATH="$SHIM_DIR:$PATH" CCS_NESTED=1 "$CCS" -p hi 2>/dev/null)
+assert_contains "CCS_NESTED=1 forces it without CLAUDECODE" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+err=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" -p hi 2>&1 >/dev/null)
+assert_contains "the banner says nested" "nested)" "$err"
+assert_eq "and stderr is that one line" "1" "$(printf '%s\n' "$err" | grep -c .)"
+err=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" with claude -p hi 2>&1 >/dev/null)
+assert_contains "the native banner too" "(native login, nested)" "$err"
+# The vanilla fallback, through a keyless default provider
+"$CCS" config set _defaults provider anthropic >/dev/null 2>&1
+"$CCS" config set anthropic api_key "" >/dev/null 2>&1
+"$CCS" reset >/dev/null 2>&1
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" -p hi 2>&1)
+assert_contains "vanilla fallback: still vanilla" "launching vanilla claude" "$out"
+assert_contains "vanilla fallback: retries injected" "CLAUDE_CODE_MAX_RETRIES=3" "$out"
+# ccs env is not a launch: nested or not, the same script
+"$CCS" use zai >/dev/null 2>&1
+assert_eq "ccs env is unchanged when nested" "$("$CCS" env 2>&1)" "$(CLAUDECODE=1 "$CCS" env 2>&1)"
+rm -rf "$SHIM_DIR"
+teardown
+
+printf '\033[1m[nested mode: relaunch]\033[0m\n'
+setup
+set_all_keys "test-key-123"
+"$CCS" use zai >/dev/null 2>&1
+"$CCS" relaunch on >/dev/null 2>&1
+relaunch_shim "$RL_MSG"
+out=$(PATH="$RL_DIR:$PATH" CLAUDECODE=1 CCS_RELAUNCH_NOW="$RL_NOW_0110" "$CCS" -p hi 2>&1 || true)
+assert_not_contains "relaunch=on is skipped when nested" "RESUMED" "$out"
+assert_not_contains "no wait either" "relaunching at" "$out"
+assert_contains "claude's limit message reaches the caller" "hit your session limit" "$out"
+rm -f "$RL_DIR/ran"
+assert_exit "and ccs exits with claude's status" "1" \
+    env PATH="$RL_DIR:$PATH" CLAUDECODE=1 CCS_RELAUNCH_NOW="$RL_NOW_0110" "$CCS" -p hi
+rm -f "$RL_DIR/ran"
+out=$(PATH="$RL_DIR:$PATH" CLAUDECODE=1 CCS_RELAUNCH_NOW="$RL_NOW_0110" "$CCS" --relaunch -p hi 2>&1)
+assert_contains "--relaunch still wins" "RESUMED:--continue -p hi" "$out"
+rm -f "$RL_DIR/ran"
+out=$(PATH="$RL_DIR:$PATH" CLAUDECODE=1 CCS_NESTED=0 CCS_RELAUNCH_NOW="$RL_NOW_0110" "$CCS" -p hi 2>&1)
+assert_contains "CCS_NESTED=0 keeps the configured relaunch" "RESUMED:--continue -p hi" "$out"
+rm -rf "$RL_DIR"
+out=$(CLAUDECODE=1 "$CCS" relaunch status)
+assert_contains "relaunch status still reports the config" "Relaunch:  on" "$out"
+assert_contains "and that nested launches skip it" "nested" "$out"
+assert_contains "ccs status too" "Relaunch:  on" "$(CLAUDECODE=1 "$CCS" status)"
+assert_not_contains "not nested: no such note" "nested" "$("$CCS" relaunch status)"
+out=$(CLAUDECODE=1 "$CCS" doctor 2>&1 || true)
+assert_contains "doctor reports the configured relaunch" "relaunch on" "$out"
+assert_contains "and the nested defaults" "nested launch (CLAUDECODE is set)" "$out"
+out=$(CCS_NESTED=1 CLAUDE_CODE_MAX_RETRIES=5 "$CCS" doctor 2>&1 || true)
+assert_contains "doctor names a forced nested mode" "nested launch (CCS_NESTED=1)" "$out"
+assert_contains "and the caller's retry count" "CLAUDE_CODE_MAX_RETRIES=5" "$out"
+assert_not_contains "not nested: doctor says nothing of it" "nested launch" "$("$CCS" doctor 2>&1 || true)"
+"$CCS" relaunch off >/dev/null 2>&1
+teardown
+
+printf '\033[1m[nested mode: auto sync]\033[0m\n'
+sync_setup
+make_claude_home
+SHIM_DIR=$(mktemp -d)
+printf '#!/bin/sh\necho CLAUDE_RAN\n' > "$SHIM_DIR/claude"
+chmod +x "$SHIM_DIR/claude"
+sync_init_repo
+"$CCS" sync auto on >/dev/null 2>&1
+set_all_keys "test-key-123"
+"$CCS" use zai >/dev/null 2>&1
+remote_commits() {
+    git --git-dir="$TEST_CONFIG_DIR/remote.git" rev-list --all --count 2>/dev/null || echo 0
+}
+before=$(remote_commits)
+state_before=$(cat "$TEST_CONFIG_DIR/.claude-provider/sync-state" 2>/dev/null || echo none)
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 "$CCS" launch 2>&1)
+assert_contains "a nested launch still runs claude" "CLAUDE_RAN" "$out"
+assert_eq "without an auto sync: nothing pushed" "$before" "$(remote_commits)"
+assert_eq "and the sync state untouched" "$state_before" \
+    "$(cat "$TEST_CONFIG_DIR/.claude-provider/sync-state" 2>/dev/null || echo none)"
+assert_not_contains "silently" "sync" "$out"
+CLAUDECODE=1 "$CCS" sync push >/dev/null 2>&1
+after_push=$(remote_commits)
+assert_eq "an explicit sync push still runs when nested" "true" \
+    "$([ "$after_push" -gt "$before" ] && echo true || echo false)"
+printf '# changed\n' >> "$CLAUDE_HOME/CLAUDE.md"
+out=$(PATH="$SHIM_DIR:$PATH" CLAUDECODE=1 CCS_NESTED=0 "$CCS" launch 2>&1)
+assert_contains "CCS_NESTED=0: claude runs" "CLAUDE_RAN" "$out"
+assert_eq "and the auto sync is back" "true" \
+    "$([ "$(remote_commits)" -gt "$after_push" ] && echo true || echo false)"
+"$CCS" sync auto off >/dev/null 2>&1
+rm -rf "$SHIM_DIR"
 teardown
 
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
