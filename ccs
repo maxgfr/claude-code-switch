@@ -43,6 +43,13 @@ RELAUNCH_TMP_DIR="${CONFIG_DIR}/tmp"
 # "Now" for the reset-time maths. Overridable only so the test suite can wait
 # two seconds instead of until 1:10am — there is no reason to set it.
 CCS_RELAUNCH_NOW="${CCS_RELAUNCH_NOW:-}"
+# --- Nested mode (see is_nested) ---
+# How many times claude retries a failed API call when an agent drove the
+# launch. Claude Code's own default backs off for minutes on a 429, and some
+# providers answer 429 for errors no retry fixes (model not in the plan, no
+# balance): three retries fail in seconds with the provider's message instead.
+NESTED_MAX_RETRIES=3
+NESTED_RETRIES=""                             # set by launch_prepare, empty = do not inject
 # Every variable ccs manages, as `env -u` words. One list so the native launch
 # and the vanilla fallback can never drift apart: both claim to run claude as
 # claude, and both have to mean it.
@@ -1406,7 +1413,9 @@ cmd_caffeine() {
 # that means: hit the limit, quit claude, ccs takes it from there. Nothing is
 # written anywhere; the recording is a temp file removed as soon as it is read.
 
-relaunch_mode() {
+# What the user asked for: --relaunch / --no-relaunch, else the config. Status
+# and doctor show this one, so they never report a nested default as config.
+relaunch_setting() {
     local mode="$RELAUNCH_OVERRIDE"
     if [ -z "$mode" ]; then
         if [ -z "${PROVIDERS+x}" ]; then
@@ -1424,10 +1433,25 @@ relaunch_mode() {
     esac
 }
 
+# What a launch does. Nested in an agent session, off unless the flag says on:
+# a child that waits hours for a usage reset blocks the agent that called it.
+relaunch_mode() {
+    if [ -z "$RELAUNCH_OVERRIDE" ] && is_nested; then
+        printf 'off'
+        return
+    fi
+    relaunch_setting
+}
+
 relaunch_line() {
-    if [ "$(relaunch_mode)" = "on" ]; then
-        printf '  %sRelaunch:%s  on %s(claude --continue once the usage limit resets)%s\n' \
-            "${C_BOLD}" "${C_RESET}" "${C_DIM}" "${C_RESET}"
+    if [ "$(relaunch_setting)" = "on" ]; then
+        if [ "$(relaunch_mode)" = "off" ]; then
+            printf '  %sRelaunch:%s  on %s(skipped here: nested in a Claude Code session, --relaunch forces it)%s\n' \
+                "${C_BOLD}" "${C_RESET}" "${C_DIM}" "${C_RESET}"
+        else
+            printf '  %sRelaunch:%s  on %s(claude --continue once the usage limit resets)%s\n' \
+                "${C_BOLD}" "${C_RESET}" "${C_DIM}" "${C_RESET}"
+        fi
     else
         printf '  %sRelaunch:%s  off\n' "${C_BOLD}" "${C_RESET}"
     fi
@@ -1777,9 +1801,29 @@ launch_vanilla() {
     # `eval "$(ccs env)"` for another provider would otherwise win silently,
     # and this path announces vanilla claude while sending the session to that
     # provider's endpoint on that provider's token. Keep awake still applies —
-    # it is about the machine, not about the provider.
+    # it is about the machine, not about the provider. CLAUDE_CODE_MAX_RETRIES
+    # is not in the scrub list: a caller's own value always reaches claude.
     # shellcheck disable=SC2086  # intentional: fixed words, empty means "no wrapper"
-    launch_run env $CCS_SCRUB $CAFFEINE_CMD claude "$@"
+    launch_run env $CCS_SCRUB \
+        ${NESTED_RETRIES:+"CLAUDE_CODE_MAX_RETRIES=$NESTED_RETRIES"} \
+        $CAFFEINE_CMD claude "$@"
+}
+
+# Nested mode: ccs was started by a command a Claude Code session ran, which
+# Claude Code marks with CLAUDECODE=1 — an agent fanning out
+# `ccs with <p> -p … --output-format json`, often several at once. Three
+# defaults change for it (fast 429s, no relaunch, no auto sync); nothing is
+# written and nothing is printed beyond a word in the launch banner.
+# CCS_NESTED=0 turns detection off, CCS_NESTED=1 forces it (scripts, CI).
+is_nested() {
+    case "${CCS_NESTED:-}" in
+        0|off|false|no) return 1 ;;
+        1|on|true|yes)  return 0 ;;
+    esac
+    case "${CLAUDECODE:-}" in
+        ""|0) return 1 ;;
+    esac
+    return 0
 }
 
 # Everything a launch does before the provider matters, shared by `ccs`,
@@ -1788,6 +1832,13 @@ launch_prepare() {
     # Config sync runs before anything provider-related: it is about ~/.claude,
     # not about which model answers. It can never stop the launch.
     sync_auto_launch
+
+    # Nested: fail fast on a 429, unless the caller chose its own retry count.
+    # Spliced into every launch's env list as a NAME=value word, after the -u's.
+    NESTED_RETRIES=""
+    if is_nested && [ -z "${CLAUDE_CODE_MAX_RETRIES:-}" ]; then
+        NESTED_RETRIES="$NESTED_MAX_RETRIES"
+    fi
 
     # Resolved before load_state so the vanilla fallback is caffeinated too —
     # a missing tool warns and launches anyway, it is never fatal.
@@ -1843,18 +1894,27 @@ launch_resolved() {
         die "claude command not found. Install Claude Code first."
     fi
 
+    # Nested launches say so in the banner, and nowhere else: an agent reads
+    # stdout, and one word on the stderr line it already gets costs it nothing.
+    local nested=""
+    if is_nested; then
+        nested="nested"
+    fi
+
     # Native login — claude exactly as it runs on its own: nothing set, and the
     # vars ccs manages scrubbed so a stale `eval "$(ccs env)"` from another
     # provider cannot survive into this session. The wrapper still applies:
     # keeping the machine awake is about the machine, not about the provider.
     if [ -n "$ACTIVE_NATIVE" ]; then
+        local how="native login"
         if [ -n "$CAFFEINE_CMD" ]; then
-            note "Launching claude ${C_DIM}(native login, caffeinated)${C_RESET}"
-        else
-            note "Launching claude ${C_DIM}(native login)${C_RESET}"
+            how="$how, caffeinated"
         fi
+        note "Launching claude ${C_DIM}(${how}${nested:+, $nested})${C_RESET}"
         # shellcheck disable=SC2086  # intentional: fixed words, empty means "no wrapper"
-        launch_run env $CCS_SCRUB $CAFFEINE_CMD claude "$@"
+        launch_run env $CCS_SCRUB \
+            ${NESTED_RETRIES:+"CLAUDE_CODE_MAX_RETRIES=$NESTED_RETRIES"} \
+            $CAFFEINE_CMD claude "$@"
     fi
 
     load_limits "$ACTIVE_PROVIDER" "$ACTIVE_MODEL" "$ACTIVE_BASE_URL"
@@ -1865,6 +1925,9 @@ launch_resolved() {
     fi
     if [ -n "$CAFFEINE_CMD" ]; then
         detail="${detail:+$detail, }caffeinated"
+    fi
+    if [ -n "$nested" ]; then
+        detail="${detail:+$detail, }nested"
     fi
     if [ -n "$detail" ]; then
         note "Launching claude with ${C_BOLD}${ACTIVE_PROVIDER}${C_RESET} / ${C_CYAN}$(model_label short)${C_RESET} ${C_DIM}(${detail})${C_RESET}"
@@ -1903,6 +1966,7 @@ launch_resolved() {
             CLAUDE_CODE_SUBAGENT_MODEL="$ACTIVE_SONNET" \
             ANTHROPIC_SMALL_FAST_MODEL="$ACTIVE_HAIKU" \
             $ctx_env $out_env \
+            ${NESTED_RETRIES:+"CLAUDE_CODE_MAX_RETRIES=$NESTED_RETRIES"} \
             $CAFFEINE_CMD claude "$@"
     else
         # Native Anthropic — use ANTHROPIC_API_KEY, no BASE_URL override.
@@ -1925,6 +1989,7 @@ launch_resolved() {
             -u CLAUDE_CODE_MAX_OUTPUT_TOKENS \
             ANTHROPIC_API_KEY="$ACTIVE_API_KEY" \
             ${ACTIVE_MODEL:+"ANTHROPIC_MODEL=$ACTIVE_MODEL"} \
+            ${NESTED_RETRIES:+"CLAUDE_CODE_MAX_RETRIES=$NESTED_RETRIES"} \
             $CAFFEINE_CMD claude "$@"
     fi
 }
@@ -2167,6 +2232,21 @@ ${C_BOLD}RELAUNCH${C_RESET}
     a real tty; on a pipe through tee. The recording is a temp file, gone as
     soon as the session ends. Without script(1), ccs warns and runs claude as
     usual. Ctrl-C during the wait gives up. 'ccs env' cannot carry it.
+
+${C_BOLD}INSIDE CLAUDE CODE${C_RESET}
+    An agent can run 'ccs with <provider>[/<model>] -p "…" --output-format json'
+    itself, several at once: stdout is claude's alone, no '< /dev/null' needed.
+    Claude Code sets CLAUDECODE=1 for the commands it runs, and those launches
+    change three defaults so a child never stalls the agent that called it:
+
+        CLAUDE_CODE_MAX_RETRIES=3   a 429 fails in seconds, not minutes —
+                                    unless you set your own value
+        relaunch off                --relaunch still turns it on
+        no auto sync                the parent session already synced
+
+    CCS_NESTED=0 turns this off, CCS_NESTED=1 turns it on without CLAUDECODE
+    (scripts, CI). 'ccs status' and 'ccs relaunch status' keep showing your
+    configured relaunch; caffeine and explicit 'ccs sync' are unchanged.
 
 ${C_BOLD}PACKS${C_RESET}
     A pack is a named set of documented settings that ccs writes into
@@ -2594,7 +2674,7 @@ doctor_sync() {
 }
 
 doctor_relaunch() {
-    if [ "$(relaunch_mode)" = "off" ]; then
+    if [ "$(relaunch_setting)" = "off" ]; then
         doctor_ok "relaunch off"
     elif command -v script >/dev/null 2>&1; then
         doctor_ok "relaunch on via: $(command -v script)"
@@ -2603,11 +2683,25 @@ doctor_relaunch() {
     fi
 }
 
+# Only when nested: a person at a terminal has nothing to learn from it
+doctor_nested() {
+    is_nested || return 0
+    local why="CLAUDECODE is set" retries="${NESTED_MAX_RETRIES} retries on an API error"
+    case "${CCS_NESTED:-}" in
+        1|on|true|yes) why="CCS_NESTED=${CCS_NESTED}" ;;
+    esac
+    if [ -n "${CLAUDE_CODE_MAX_RETRIES:-}" ]; then
+        retries="your CLAUDE_CODE_MAX_RETRIES=${CLAUDE_CODE_MAX_RETRIES}"
+    fi
+    doctor_ok "nested launch ($why): $retries, no relaunch, no auto sync — CCS_NESTED=0 turns it off"
+}
+
 cmd_doctor() {
     printf '\n'
     doctor_tools
     doctor_caffeine
     doctor_relaunch
+    doctor_nested
     doctor_perm "$CONFIG_DIR" 700
     doctor_perm "$CONFIG_FILE" 600
     doctor_perm "$ACTIVE_FILE" 600
@@ -4767,8 +4861,14 @@ sync_run_bounded() {
 }
 
 # Called from cmd_launch. Never fatal: a sync problem must not stop Claude Code.
+# Skipped when nested: the session that started ccs already synced at its own
+# launch, and children run in parallel would race on one working copy — the
+# timeout branch below removes index.lock, which may be a sibling's live lock.
 sync_auto_launch() {
     local rc=0
+    if is_nested; then
+        return 0
+    fi
     load_sync_cfg
     [ "${SYNC_AUTO_LAUNCH:-}" = "true" ] || return 0
     [ -n "$SYNC_REMOTE" ] || return 0

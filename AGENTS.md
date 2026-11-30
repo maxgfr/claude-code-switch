@@ -319,6 +319,38 @@ config.
   `script` (the shim saw a tty and `RESUMED:--continue` came back)
 - **Not a third exception to the zero-interference principle**: it writes `[_defaults] relaunch=`
   only, never `~/.claude`
+- **Nested launches skip it.** `relaunch_mode` is what a launch does and returns `off` when
+  `is_nested` and `RELAUNCH_OVERRIDE` is empty (`--relaunch` still wins); `relaunch_setting` is the
+  flag-or-config value, and it is what `relaunch_line` (status) and `doctor_relaunch` show — status
+  must not report a nested default as the user's config. The line adds a dim note when the two differ
+
+## Nested mode (ccs run by a Claude Code session)
+
+- Claude Code exports `CLAUDECODE=1` to the commands it runs. An agent driving ccs fans out
+  `ccs with <p>[/<model>] -p … --output-format json`, often in parallel, and three defaults that
+  suit a person at a terminal stall it. `is_nested` is the single test: `CCS_NESTED=0|off|false|no`
+  never, `1|on|true|yes` always (scripts, CI), otherwise `CLAUDECODE` non-empty and not `0`.
+  Nothing is persisted; it is read from the environment at every call
+- **Fast 429s.** `launch_prepare` sets `NESTED_RETRIES=$NESTED_MAX_RETRIES` (3) unless the caller's
+  `CLAUDE_CODE_MAX_RETRIES` is non-empty, and the four launch sites (vanilla, native, third-party,
+  Anthropic) append `${NESTED_RETRIES:+"CLAUDE_CODE_MAX_RETRIES=$NESTED_RETRIES"}` to their env
+  list, after every `-u` (env stops reading options at the first `NAME=value`). A `NAME=value`
+  word, not a change to `launch_run`, so it works whether `launch_run` execs `env` or applies the
+  list itself. Z.AI answers 429 for "model not in plan" (`1311`) and "no balance" (`1113`); Claude
+  Code's default backoff makes those look hung for minutes, 3 retries fail in ~6 s with the
+  message. **`CLAUDE_CODE_MAX_RETRIES` is not in `$CCS_SCRUB`** and must not be: the native and
+  vanilla launches would then drop a caller's own value
+- **No relaunch** unless `--relaunch` (see Relaunch). **No auto launch sync** (see Config sync).
+  Caffeine is unchanged: it is about the machine
+- **`ccs env` is unchanged.** It is not a launch, and an `eval "$(ccs env)"` done from an agent
+  shell must not leave a retry count behind in it
+- **Quiet by design.** No extra stderr line: the launch banner, already on stderr, gains `nested`
+  in its parenthesis (`(131K context, nested)`, `(native login, nested)`) and that is all. An
+  agent reads stdout; a person reading its stderr still sees why the defaults differ.
+  `doctor_nested` prints one `ok` line, only when nested
+- `test.sh` unsets `CLAUDECODE`, `CCS_NESTED` and `CLAUDE_CODE_MAX_RETRIES` at the top — the suite
+  is routinely run from inside Claude Code, which would otherwise turn relaunch and auto sync off
+  under the tests that check them. The `[nested mode: …]` sections set them per command
 
 ## Config sync (`ccs sync`)
 
@@ -388,6 +420,11 @@ config.
   `$SYNC_CRITICAL_FILE` for the duration of the rewrite and `sync_run_bounded` waits rather than
   kills while it exists, up to a ceiling twelve times the budget. A marker left by a run that was
   killed anyway is cleared at the start of the next one
+- **Nested launches skip the auto sync.** `sync_auto_launch` returns at once when `is_nested`:
+  the session that started ccs synced at its own launch, and parallel children raced on one
+  working copy — the timeout branch's `rm -f .git/index.lock` could remove a sibling's live lock.
+  Explicit `ccs sync push|pull` are not launches and are unaffected; neither are the
+  `SessionStart`/`SessionEnd` hooks, which run `ccs sync` commands, not launches
 - `sync auto on` runs inside `sync_run_bounded` (background job + `kill -0` watchdog — macOS has no
   `timeout(1)`) and **must never be fatal**: `cmd_launch` calls it before anything provider-related
   and ignores every failure. The watchdog ticks every 0.1 s (`sleep 0.1` is not POSIX but GNU,
@@ -426,6 +463,8 @@ config.
   connection, the budget running out — is a `warn` that says *could not reach*, never that the
   repository is missing. Skipped when git is absent. The launch warning now points at
   `ccs doctor` first
+- `doctor_nested` adds one `ok` line when `is_nested` (why, retry count, what is skipped) and
+  prints nothing otherwise
 - `test.sh` covers it with the existing stubs plus a rebuilt bare `PATH` (same trick as
   `[sync: git absent]`) to reach every warn, and a hand-written `settings.json` for the orphan-hook
   and invalid-JSON fails

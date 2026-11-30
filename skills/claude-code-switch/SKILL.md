@@ -1,6 +1,6 @@
 ---
 name: claude-code-switch
-description: Drive claude-code-switch (`ccs`) — switch Claude Code between providers (native login, Anthropic API, OpenRouter, DeepSeek, Z.AI, Kimi, Qwen, MiniMax, any Anthropic-compatible endpoint) and models, apply reversible settings packs (privacy, no-trace, guard, quiet, autonomous), back up and sync ~/.claude to a gist or private repo, keep the machine awake, relaunch after the usage limit, and diagnose the install. Use when the user mentions ccs or claude-code-switch, wants another provider or model for Claude Code, wants less telemetry or no Claude attribution in commits and PRs, wants secrets guarded under bypassPermissions, wants their Claude Code config on another machine, or wants a long run to survive sleep and usage limits.
+description: Drive claude-code-switch (`ccs`) — switch Claude Code between providers (native login, Anthropic API, OpenRouter, DeepSeek, Z.AI, Kimi, Qwen, MiniMax, any Anthropic-compatible endpoint) and models, apply reversible settings packs (privacy, no-trace, guard, quiet, autonomous), back up and sync ~/.claude to a gist or private repo, keep the machine awake, relaunch after the usage limit, and diagnose the install. Use when the user mentions ccs or claude-code-switch, wants another provider or model for Claude Code (including a headless one-off from this session, or several in parallel), wants less telemetry or no Claude attribution in commits and PRs, wants secrets guarded under bypassPermissions, wants their Claude Code config on another machine, or wants a long run to survive sleep and usage limits.
 license: MIT
 metadata:
   author: maxgfr
@@ -40,6 +40,25 @@ ccs sync status     # remote, last sync, what a push would send
   and `ccs config set <section> <key> <value>`.
 - `ccs sync import` needs `--yes` when stdin is not a terminal — and the user's
   explicit go-ahead, see below.
+
+## Asking another model from your session
+
+`ccs with <provider>[/<model>] -p "…" --output-format json` is a one-off
+headless claude on that provider: nothing saved, stdout is claude's JSON alone
+(ccs's own lines go to stderr), no `< /dev/null` needed. Fanning out several
+in parallel, on the same or different providers, is fine.
+
+Inside Claude Code (`CLAUDECODE=1`), ccs adapts those launches on its own:
+
+- **Errors come back fast.** Claude retries an API error 3 times, not for
+  minutes. An HTTP 429 that says the model is not in the plan or the balance is
+  insufficient (Z.AI `1311` / `1113`) will not clear by retrying: pick another
+  model or provider, or tell the user — do not rerun the same call.
+- **No relaunch after a usage limit** and **no auto sync** on these launches,
+  even when the user turned them on: nothing waits hours, nothing races on the
+  sync working copy. `--relaunch` forces the wait — only if the user wants it.
+- `ccs status` still shows the user's configured relaunch. `CCS_NESTED=0`
+  switches all of this off; leave it alone unless the user asks.
 
 ## API keys
 
@@ -118,6 +137,7 @@ Transcripts, history and credentials never leave; a secret scan gates every push
   reset, then `claude --continue` with the same arguments. `-p` is fully
   automatic.
 - Both apply only to sessions launched through `ccs`, never to a bare `claude`.
+  Relaunch is skipped for the launches you run yourself (see above).
 
 ## Undo
 
