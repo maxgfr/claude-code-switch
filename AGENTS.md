@@ -673,6 +673,10 @@ config.
   block its own session (bare `ccs` / `launch` / `with` without `-p`, `ccs config` alone), key
   handling (stdin or the user's own terminal, never argv), the subscription vs API-billing trap,
   which commands need the user's go-ahead, and how to respond to a `guard` / `no-trace` refusal
+- **Its fan-out recipe uses no arrays**, on purpose: an agent's shell may be zsh, where arrays
+  start at 1, and two sessions out of two indexed from 0 and sent one call with an empty prompt
+  (#20). A `for` over quoted words, one output file per call, `wait`, then jq on each file runs
+  the same in sh, bash and zsh. Keep it that way when touching it
 - `test.sh` `[agent skill]` checks the frontmatter (name = directory, description ≤ 1024
   chars, the Agent Skills limit), that the skill names every state-changing command and every
   pack in `$PACK_NAMES` (read from `ccs`, so a new pack fails until the skill covers it), and

@@ -48,6 +48,29 @@ headless claude on that provider: nothing saved, stdout is claude's JSON alone
 (ccs's own lines go to stderr), no `< /dev/null` needed. Fanning out several
 in parallel, on the same or different providers, is fine.
 
+Your shell may be zsh, where arrays start at 1, not 0 — an indexed fan-out
+then sends one call with an empty prompt. This recipe uses no arrays and runs
+the same in sh, bash and zsh: one file per call, `wait`, then read each one.
+
+```sh
+dir=$(mktemp -d); i=0
+for prompt in "Summarize src/a.c" "Summarize src/b.c" "Summarize src/c.c"; do
+  i=$((i + 1)); printf '%s\n' "$prompt" > "$dir/$i.prompt"
+  ccs with zai/glm-5.3-flash -p "$prompt" --output-format json \
+    > "$dir/$i.json" 2> "$dir/$i.err" &
+done
+wait
+for f in "$dir"/*.json; do
+  n=${f%.json}; echo "== $(cat "$n.prompt")"
+  if [ ! -s "$f" ]; then echo "FAILED, no output: see $n.err"
+  elif jq -e .is_error "$f" > /dev/null; then echo "FAILED: $(jq -r .result "$f")"
+  else jq -r .result "$f"; fi
+done
+```
+
+A failed call (`is_error` true, e.g. a 429 "not in plan") is reported to the
+user or retried alone on another model — never rerun the whole batch.
+
 Inside Claude Code (`CLAUDECODE=1`), ccs adapts those launches on its own:
 
 - **Errors come back fast.** Claude retries an API error 3 times, not for
