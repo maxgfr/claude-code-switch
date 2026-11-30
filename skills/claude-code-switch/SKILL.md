@@ -71,7 +71,9 @@ done
 A failed call (`is_error` true, e.g. a 429 "not in plan") is reported to the
 user or retried alone on another model — never rerun the whole batch.
 
-Inside Claude Code (`CLAUDECODE=1`), ccs adapts those launches on its own:
+Run from Claude Code, Codex or OpenCode (ccs reads `CLAUDECODE`, `OPENCODE`,
+`CODEX_THREAD_ID` / `CODEX_CI` or `AI_AGENT` from your environment), ccs
+adapts those launches on its own — `ccs doctor` names the agent it detected:
 
 - **Errors come back fast.** Claude retries an API error 3 times, not for
   minutes. An HTTP 429 that says the model is not in the plan or the balance is

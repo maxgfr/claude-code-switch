@@ -17,7 +17,7 @@ Inspired by [foreveryh/claude-code-switch](https://github.com/foreveryh/claude-c
 - **Config backup & sync**: push `~/.claude` to a gist or private repo, restore it on any machine
 - **Settings packs**: `ccs pack on privacy no-trace guard` — no telemetry, no Claude attribution in anything you publish, secrets and force pushes out of reach in `bypassPermissions`; `ccs pack off` puts back exactly what was there
 - **Keep awake**: `ccs caffeine on` stops the machine sleeping mid-session, for exactly as long as claude runs
-- **Agent-friendly**: run from inside Claude Code, `ccs with <provider> -p …` fails fast on a 429, never waits hours for a usage reset and skips the launch sync — see [Using ccs from an agent](#using-ccs-from-an-agent-inside-claude-code)
+- **Agent-friendly**: run from inside Claude Code, Codex or OpenCode, `ccs with <provider> -p …` fails fast on a 429, never waits hours for a usage reset and skips the launch sync — see [Using ccs from an agent](#using-ccs-from-an-agent-claude-code-codex-opencode)
 - **Tiny footprint**: pure POSIX sh — no python, no node; `jq`, `llm-models`, `git` and `gh` are all optional, and each feature degrades instead of breaking when one is missing
 - **Zero interference**: switching provider never touches your shell, your dotfiles or your Claude Code config. Only `ccs notify`, `ccs pack` and `ccs sync` write to `~/.claude` — all explicit opt-in, all reversible, all backed up first
 - **Direct launch**: `ccs` starts Claude Code with the right env vars (scoped to that process)
@@ -748,13 +748,15 @@ stopped.
   claude's status.
 - Ctrl-C during the wait gives up. For an overnight run combine it with caffeine:
   `ccs --relaunch --caffeine -p "…"`. `ccs env` cannot carry it, like caffeine.
-- Launches started by a Claude Code session skip it unless `--relaunch` is given — a child
-  waiting hours for a reset would block the agent that called it. `ccs status` keeps showing the
-  configured value. See [Using ccs from an agent](#using-ccs-from-an-agent-inside-claude-code).
+- Launches started by an agent session (Claude Code, Codex, OpenCode) skip it unless
+  `--relaunch` is given — a child waiting hours for a reset would block the agent that called it.
+  `ccs status` keeps showing the configured value. See
+  [Using ccs from an agent](#using-ccs-from-an-agent-claude-code-codex-opencode).
 
-## Using ccs from an agent (inside Claude Code)
+## Using ccs from an agent (Claude Code, Codex, OpenCode)
 
-An agent working in a Claude Code session can run other models through ccs itself, headless:
+An agent working in a Claude Code, Codex or OpenCode session can run other models through ccs
+itself, headless:
 
 ```sh
 ccs with deepseek -p "review this diff" --output-format json
@@ -765,20 +767,34 @@ ccs with zai/glm-5.1 -p "summarise the failing tests" --output-format json
 - No `< /dev/null` needed, and several calls can run in parallel — `ccs with` saves nothing, so
   concurrent launches on different providers do not step on each other.
 
-Claude Code sets `CLAUDECODE=1` in the environment of the commands it runs. When ccs sees it, a
-launch (`ccs`, `ccs launch`, `ccs with`) changes three defaults so a child never stalls its caller:
+Each agent marks the environment of the commands it runs. When ccs sees any of these markers set
+(and not `0`), the launch is *nested*:
+
+| Agent | Marker |
+|-------|--------|
+| Claude Code | `CLAUDECODE=1` (also `AI_AGENT=claude-code_<version>_agent`) |
+| OpenCode | `OPENCODE=1` (also `AI_AGENT=opencode`) |
+| Codex CLI | `CODEX_THREAD_ID` or `CODEX_CI=1` (Codex sets no `AI_AGENT`) |
+| Any other agent | `AI_AGENT`, the shared convention — ccs names it by its value |
+
+`AGENT` (also set by OpenCode) and `CI` are deliberately ignored: the first is too common a name
+to mean an agent, and a plain CI job is not an agent session.
+
+A nested launch (`ccs`, `ccs launch`, `ccs with`) changes three defaults so a child never stalls
+its caller:
 
 | Default | Why |
 |---------|-----|
 | `CLAUDE_CODE_MAX_RETRIES=3` is passed to claude, unless you set your own | Some providers answer HTTP 429 for errors no retry fixes — Z.AI for a model outside the plan (`1311`) or no balance (`1113`). Claude Code's default backoff makes that look like a hang for minutes; with 3 retries it fails in seconds with the provider's message |
 | Relaunch is off (`--relaunch` still turns it on) | A child that hits the usage limit would otherwise wait for the reset, possibly hours |
-| The auto launch sync is skipped | The parent session already synced, and parallel children would race on one working copy. Explicit `ccs sync push/pull` still run |
+| The auto launch sync is skipped | Parallel children would race on one working copy, and a child is a one-off call, not the start of a session worth syncing for. Explicit `ccs sync push/pull` still run |
 
 Caffeine is unchanged, and so is `ccs env` (it is not a launch). The launch line on stderr ends in
-`nested` when these defaults apply; nothing else is printed. `ccs doctor` adds one line saying so.
+`nested` when these defaults apply; nothing else is printed. `ccs doctor` adds one line naming the
+agent and the marker it saw, and `ccs status` names the agent when it skips a configured relaunch.
 
-`CCS_NESTED=0` turns the detection off; `CCS_NESTED=1` turns nested mode on without `CLAUDECODE`,
-for scripts and CI that drive ccs the same way.
+`CCS_NESTED=0` turns the detection off whatever the markers say; `CCS_NESTED=1` turns nested mode
+on without any marker, for scripts and CI that drive ccs the same way.
 
 ## Config backup & sync
 
@@ -862,9 +878,10 @@ remote, a conflicting history or a detected secret produces a warning and the la
 `hooks on` installs `SessionStart`/`SessionEnd` hooks alongside the notification ones — the two
 families are independent, so `ccs notify off` does not unhook sync.
 
-A launch run from inside a Claude Code session (`CLAUDECODE=1`) skips the `auto` sync: the session
-that started it already synced. `CCS_NESTED=0` brings it back — see
-[Using ccs from an agent](#using-ccs-from-an-agent-inside-claude-code).
+A launch run from inside an agent session (Claude Code, Codex, OpenCode) skips the `auto` sync:
+the session that started it already had its chance to sync, and parallel children would race on
+one working copy. `CCS_NESTED=0` brings it back — see
+[Using ccs from an agent](#using-ccs-from-an-agent-claude-code-codex-opencode).
 
 ### Syncing the ccs config too
 
@@ -906,7 +923,7 @@ bounded by the same 5 s budget as the auto sync and never prompting for a passwo
   skips; permissions looser than `700` on `~/.claude-provider` or `600` on `config` / `active`;
   the sync remote could not be reached at all (offline, DNS, timeout — not claimed missing)
 - **info as ok** — the active provider, the sync remote (reachable) and whether its working copy
-  exists; when run from inside Claude Code, the nested defaults its launches get
+  exists; when run from inside an agent, which agent and the nested defaults its launches get
 
 ## Shell integration
 
