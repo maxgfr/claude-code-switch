@@ -8,7 +8,7 @@
 
 ## Core principle
 
-**`claude` must always work on its own.** `ccs` never modifies the user's shell, dotfiles, or Claude Code config. All state lives in `~/.claude-provider/` and env vars only exist inside the `ccs` subprocess (`exec env ... claude`).
+**`claude` must always work on its own.** `ccs` never modifies the user's shell, dotfiles, or Claude Code config. All state lives in `~/.claude-provider/` and env vars only exist inside the `ccs` subprocess (set in ccs's own environment, then `exec claude`).
 
 **Three exceptions, all opt-in:**
 
@@ -84,7 +84,12 @@ thing. It now checks validity first and says what the user has to clean up by ha
 
 - POSIX sh compatible (no bash-isms: no `[[ ]]`, no arrays, no `${var//pattern}`)
 - `local` keyword used despite not being strictly POSIX (supported everywhere in practice)
-- `env -u` used in `cmd_launch` to scrub conflicting inherited vars (same spirit as `local`: not strictly POSIX, supported by GNU/BSD/macOS/busybox). Native launch unsets third-party vars and vice versa; `cmd_env` native branch unsets the tier vars a third-party eval may have exported
+- Launch sites spell the environment as an `env -u NAME … NAME=value …` word list to scrub conflicting inherited vars. Native launch unsets third-party vars and vice versa; `cmd_env` native branch unsets the tier vars a third-party eval may have exported
+- **That list is never run as a command.** `launch_run` applies it to ccs's own environment
+  (`unset` / `export`, in order, no `eval`) and execs what follows. The words carry the API key,
+  and an argv is world-readable through `ps`; with relaunch on a terminal they used to be the argv
+  of `script(1)` and its `sh -c` for the whole session (#16). Only `-u NAME` and `NAME=value` are
+  accepted: any other `env` option dies as an internal error rather than reaching `exec`
 - `config_set` refuses a value containing a newline: one line per key is the file format, and a
   wrapped paste used to be cut at the first newline with the remainder left in the section as a
   stray line — live config if it contained an `=`
@@ -111,7 +116,7 @@ thing. It now checks validity first and says what the user has to clean up by ha
 - Unconfigured launch (no active provider + no default api_key) falls back to vanilla `claude` with a warning instead of dying (`launch_vanilla()`)
 - `load_state()` is the single place that resolves active state or `[_defaults]`; `cmd_launch`,
   `cmd_env` and `cmd_models` all go through it (return 1 = no default provider, 2 = no api key)
-- The two token-limit vars are appended to `exec env` as unquoted words that expand to nothing when
+- The two token-limit vars are appended to the env word list as unquoted words that expand to nothing when
   unknown — safe only because `is_uint` guarantees they are digits-only (`# shellcheck disable=SC2086`)
 - Config values stored in `cfg_<section>_<key>` shell variables, built by `cfg_var()`, retrieved via
   `get_cfg()`. **The join is escaped, because it is otherwise ambiguous**: section names and keys
@@ -205,7 +210,7 @@ config.
 
 ## Keep awake (`ccs caffeine`)
 
-- The whole feature is **one command prefix** spliced into the launch's `exec`, between `env` and
+- The whole feature is **one command prefix** spliced into the launch's `exec`, between the env words and
   `claude`. `exec` is what makes it correct: the assertion is scoped to the claude process, it is
   released on exit/crash/signal, and claude's exit status still reaches the shell (verified:
   `caffeinate -i sh -c 'exit 3'` → 3). The `exec` itself now lives in `launch_run`, the single
@@ -269,9 +274,19 @@ config.
 ## Relaunch after the usage limit (`ccs relaunch`)
 
 - **`launch_run` is the choke point.** The four `exec … claude` sites (vanilla, native, third-party,
-  Anthropic) call `launch_run <cmd…>` instead; off means `exec "$@"`, byte-for-byte the old
-  behaviour. On, `relaunch_loop` runs the command as a child, and only returns (to the `exec`) when
-  a tty is needed and `script(1)` is missing
+  Anthropic) call `launch_run env <words…> [wrapper] claude <args…>` instead. The leading `env`
+  words are consumed first and applied to ccs's own environment — `-u NAME` → `unset`,
+  `NAME=value` → `export "NAME=value"`, left to right, stopping at the first other word — so
+  what remains, and what any wrapper sees, is `[wrapper] claude <args…>`. **No secret may ever sit
+  in an argv**: `script(1)` and the `sh -c` it starts live as long as the session, and their argv
+  is readable by every local user. An environment is readable only by its owner. Then off means
+  `exec "$@"`; on, `relaunch_loop` runs the command as a child, and only returns (to the `exec`)
+  when a tty is needed and `script(1)` is missing. The vars also stay set for the rest of ccs (the
+  wait, its `$CAFFEINE_CMD sleep`, `date`, `awk`): nothing in ccs reads them, and those children
+  inherit them in their environment only. The `--continue` insertion still finds the `claude`
+  word. `test.sh` `[regression: no key in any argv]` has a fake claude scan `ps -A -ww -o args=`
+  while it runs, on the pipe path, with relaunch off, and on the `script(1)` path by running ccs
+  under an outer `script` (skipped, not failed, when that yields no tty)
 - **Recordings live in `~/.claude-provider/tmp/`, named `<what>.<pid>`, and every launch sweeps the
   ones whose pid is gone.** A trap cannot be the guarantee: it does not run on `SIGKILL`, and it
   does not run while the shell is still waiting on the recorded pipeline — which is exactly when a

@@ -1591,7 +1591,8 @@ relaunch_wait() {
     done
 }
 
-# Run "$@" (env … claude args) recording everything it prints into
+# Run "$@" ([wrapper] claude args — the env words were already applied by
+# launch_run, so no key is in this argv) recording everything it prints into
 # $RELAUNCH_LOG, and leave its exit status in $RELAUNCH_STATUS. On a terminal
 # script(1) provides the tty the TUI needs; on a pipe, stdout and stderr each
 # go through their own tee so the caller still sees them apart. The status
@@ -1760,7 +1761,41 @@ relaunch_loop() {
 
 # Every launch ends here. Relaunch off: exec, ccs disappears. On: ccs stays
 # around as claude's parent to watch for the usage-limit message.
+#
+# Callers pass `env -u NAME … NAME=value … [wrapper] claude args`, but the env
+# word list is applied here, to ccs's own environment, and never run as a
+# command: it carries the API key, and an argv is world-readable (`ps -axww`).
+# With relaunch on and a terminal, the list used to become the argv of
+# script(1) and of its `sh -c`, both alive for the whole session — the key
+# readable by any local user for hours. Applied in order (`-u X` then `X=1`
+# leaves X=1), exported as-is, never eval'd. Anything that runs after this in
+# ccs (the wait, its wrapper, notes) only gains them in its environment, which
+# is private to the user, like claude's own.
 launch_run() {
+    local name
+    if [ "${1:-}" = "env" ]; then
+        shift
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -u)
+                    [ $# -ge 2 ] || die "internal: 'env -u' without a name"
+                    valid_ident "$2" || die "internal: bad variable name '$2'"
+                    unset -v "$2"
+                    shift 2
+                    ;;
+                -*) die "internal: unsupported env option '$1'" ;;
+                *=*)
+                    name=${1%%=*}
+                    valid_ident "$name" || die "internal: bad variable name '$name'"
+                    # shellcheck disable=SC2163  # intentional: exports NAME=value, the word itself
+                    export "$1"
+                    shift
+                    ;;
+                *) break ;;
+            esac
+        done
+        [ $# -gt 0 ] || die "internal: nothing to launch"
+    fi
     if [ "$(relaunch_mode)" = "on" ]; then
         relaunch_loop "$@"
     fi
