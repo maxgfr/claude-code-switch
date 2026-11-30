@@ -19,7 +19,8 @@ TEST_CONFIG_DIR=""
 # of `resolve` (unset means "no match", exit 1, which is what every
 # pre-existing test expects); FAKE_LLM_LATEST holds the "tier id ctx out" lines
 # of `latest` (empty means no answer); FAKE_LLM_OLD makes `latest` fail the way
-# llm-models < 1.4 does; FAKE_LLM_CALLS, when set, journals every invocation.
+# llm-models < 1.4 does; FAKE_LLM_LATEST_FAIL names one endpoint `latest` has
+# no answer for; FAKE_LLM_CALLS, when set, journals every invocation.
 STUB_DIR=$(mktemp -d)
 cat > "$STUB_DIR/llm-models" <<'STUB'
 #!/bin/sh
@@ -38,6 +39,9 @@ case "${1:-}" in
             exit 1
         fi
         [ -n "${FAKE_LLM_LATEST:-}" ] || exit 1
+        case "$*" in
+            *"--endpoint ${FAKE_LLM_LATEST_FAIL:-//none} "*) exit 1 ;;
+        esac
         printf '%s\n' "$FAKE_LLM_LATEST" | tr ' ' '\t' ;;
     *) exit 1 ;;
 esac
@@ -724,6 +728,10 @@ assert_contains "providers complete after with" "zai" "$(comp 2 ccs with z)"
 assert_contains "config completes get/set" "set" "$(comp 2 ccs config s)"
 assert_contains "config set completes sections, reserved ones included" "_defaults" "$(comp 3 ccs config set _)"
 assert_contains "sync completes its subcommands" "push" "$(comp 2 ccs sync pu)"
+assert_contains "models completes refresh" "refresh" "$(comp 2 ccs models r)"
+assert_contains "models refresh completes providers" "mine_x" "$(comp 3 ccs models refresh mi)"
+assert_eq "models clear takes no provider" "" "$(comp 3 ccs models clear mi)"
+assert_eq "models refresh takes one provider" "" "$(comp 4 ccs models refresh zai k)"
 assert_contains "a leading launch flag is skipped" "zai" "$(comp 3 ccs --caffeine with z)"
 assert_contains "launch flags complete too" "--relaunch" "$(comp 1 ccs --rel)"
 if command -v zsh >/dev/null 2>&1; then
@@ -1537,7 +1545,9 @@ setup
 SHIM_DIR=$(mktemp -d)
 printf '#!/bin/sh\nenv | grep -E "^(ANTHROPIC|CLAUDE_CODE)" || true\n' > "$SHIM_DIR/claude"
 chmod +x "$SHIM_DIR/claude"
-set_all_keys "test-key-123"
+# Only zai has a key: a bare refresh also re-picks every other keyed auto
+# provider, which [models refresh: every auto provider] covers
+set_key zai api_key test-key-123
 cache="$TEST_CONFIG_DIR/.claude-provider/models-cache"
 FAKE_LLM_LATEST=$(latest_answer zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.3-flash 1000000 131072)
 export FAKE_LLM_CALLS="$TEST_CONFIG_DIR/llm-calls"
@@ -1647,6 +1657,104 @@ assert_contains "models says who picked" "Picked by llm-models latest (model=aut
 out=$("$CCS" models refresh)
 opus_line=$(printf '%s\n' "$out" | grep '^  opus ')
 assert_contains "models refresh credits llm-models" "llm-models" "$opus_line"
+latest_default
+teardown
+
+# -- auto: `ccs models refresh` re-picks every provider on auto, not only the
+# active one (issue #22: active zai pinned, [zai] model=auto, and `ccs with
+# zai` kept the rejected pick for a day) --
+printf '\033[1m[models refresh: every auto provider]\033[0m\n'
+setup
+cache="$TEST_CONFIG_DIR/.claude-provider/models-cache"
+set_key zai api_key test-key-123
+set_key kimi api_key test-key-123
+set_key deepseek api_key test-key-123
+set_key deepseek model deepseek-chat
+set_key anthropic api_key sk-ant-test
+set_key anthropic model auto
+# zai and kimi: keyed, on auto. deepseek: keyed, pinned. anthropic: keyed, auto
+# but pins nothing. qwen and minimax: auto, no key. claude: native.
+"$CCS" use zai glm-5.1 >/dev/null 2>&1
+now=$(date +%s)
+for p in zai kimi qwen; do
+    for t in opus sonnet haiku; do
+        printf '%s auto#%s 204800 131072 %s %s/old-%s\n' "$p" "$t" "$now" "$p" "$t" >> "$cache"
+    done
+done
+pick() { awk -v p="$1" '$1 == p && $2 == "auto#sonnet" { print $6 }' "$cache"; }
+pick_tier() { awk -v p="$1" -v t="auto#$2" '$1 == p && $2 == t { print $6 }' "$cache"; }
+export FAKE_LLM_CALLS="$TEST_CONFIG_DIR/llm-calls"
+FAKE_LLM_LATEST=$(latest_answer zai/glm-5.4 zai/glm-5.4 zai/glm-5.3-flash 1000000 131072)
+rc=0
+out=$("$CCS" models refresh 2>&1) || rc=$?
+calls=$(cat "$FAKE_LLM_CALLS")
+assert_eq "refresh exits 0" "0" "$rc"
+assert_eq "one latest call per refreshed provider" "2" "$(llm_latest_calls)"
+assert_contains "the active provider's own auto section is asked" "latest --endpoint https://api.z.ai/api/anthropic" "$calls"
+assert_contains "another keyed auto provider is asked" "latest --endpoint https://api.moonshot.ai/anthropic" "$calls"
+assert_not_contains "a keyless auto provider is not asked" "dashscope" "$calls"
+assert_not_contains "nor the other keyless one" "minimax" "$calls"
+assert_not_contains "a pinned provider is not asked for a pick" "latest --endpoint https://api.deepseek.com" "$calls"
+assert_not_contains "anthropic on auto pins nothing, so nothing is asked" "api.anthropic.com" "$calls"
+assert_eq "the cache holds zai's new pick (over a fresh old one)" "zai/glm-5.4" "$(pick zai)"
+assert_eq "and its new haiku pick" "zai/glm-5.3-flash" "$(pick_tier zai haiku)"
+assert_eq "the cache holds kimi's new pick" "zai/glm-5.4" "$(pick kimi)"
+assert_eq "the keyless provider's pick is left alone" "qwen/old-sonnet" "$(pick qwen)"
+assert_contains "the output names zai's pick" "Re-picked zai / auto → glm-5.4 (opus glm-5.4, haiku glm-5.3-flash)" "$out"
+assert_contains "and kimi's" "Re-picked kimi / auto → glm-5.4" "$out"
+assert_not_contains "no line for the keyless provider" "Re-picked qwen" "$out"
+assert_not_contains "nor the native login" "Re-picked claude" "$out"
+assert_not_contains "nor anthropic" "Re-picked anthropic" "$out"
+assert_contains "the active provider's table is still shown" "glm-5.1" "$(printf '%s\n' "$out" | grep '^  main ')"
+assert_contains "ccs list follows" "auto → glm-5.4" "$("$CCS" list | grep ' kimi ')"
+# One provider without an answer: a warn, the stale pick kept, the rest done
+FAKE_LLM_LATEST=$(latest_answer zai/glm-5.5 zai/glm-5.5 zai/glm-5.5-air 1000000 131072)
+rc=0
+out=$(FAKE_LLM_LATEST_FAIL=https://api.moonshot.ai/anthropic "$CCS" models refresh 2>&1) || rc=$?
+assert_eq "a failing provider does not fail the refresh" "0" "$rc"
+assert_contains "the failing provider gets a warn" "warn: [kimi] model=auto: llm-models gave no answer — keeping the last pick" "$out"
+assert_not_contains "and no Re-picked line" "Re-picked kimi" "$out"
+assert_eq "its cached pick is kept" "zai/glm-5.4" "$(pick kimi)"
+assert_contains "the other provider is still re-picked" "Re-picked zai / auto → glm-5.5" "$out"
+assert_eq "and cached" "zai/glm-5.5" "$(pick zai)"
+# Nothing cached and no answer: a warn too, never the launch path's die
+grep -v '^kimi ' "$cache" > "$cache.tmp" && mv "$cache.tmp" "$cache"
+rc=0
+out=$(FAKE_LLM_LATEST_FAIL=https://api.moonshot.ai/anthropic "$CCS" models refresh 2>&1) || rc=$?
+assert_eq "nothing cached for one provider still exits 0" "0" "$rc"
+assert_contains "it is a warn naming the provider" "warn: [kimi] has model=auto, but 'llm-models latest' returned nothing" "$out"
+assert_not_contains "not an error" "error:" "$out"
+assert_contains "and the loop went on" "Re-picked zai" "$out"
+# `ccs models refresh <provider>`: that one only, active or not
+FAKE_LLM_LATEST=$(latest_answer zai/glm-5.6 zai/glm-5.6 zai/glm-5.6-air 1000000 131072)
+rm -f "$FAKE_LLM_CALLS"
+out=$("$CCS" models refresh kimi 2>&1)
+calls=$(cat "$FAKE_LLM_CALLS")
+assert_eq "a named refresh asks once" "1" "$(llm_latest_calls)"
+assert_contains "for that provider's endpoint" "latest --endpoint https://api.moonshot.ai/anthropic" "$calls"
+assert_eq "its pick is cached" "zai/glm-5.6" "$(pick kimi)"
+assert_eq "the others are left alone" "zai/glm-5.5" "$(pick zai)"
+assert_contains "the output names the provider and pick" "kimi / auto → glm-5.6 (opus glm-5.6, haiku glm-5.6-air)" "$out"
+assert_contains "followed by its table" "llm-models" "$(printf '%s\n' "$out" | grep '^  main ')"
+out=$("$CCS" models refresh zai 2>&1)
+assert_contains "the active provider by name is its section, what ccs with launches" "zai / auto → glm-5.6" "$out"
+assert_contains "and the active state is untouched" "MODEL=glm-5.1" "$(cat "$TEST_CONFIG_DIR/.claude-provider/active")"
+rm -f "$FAKE_LLM_CALLS"
+out=$(FAKE_LLM_MODELS="128000 8192 deepseek/deepseek-chat" "$CCS" models refresh deepseek 2>&1)
+assert_eq "a pinned provider by name asks for no pick" "0" "$(llm_latest_calls)"
+assert_contains "but refreshes its window" "128K" "$(printf '%s\n' "$out" | grep '^  main ')"
+assert_exit "an unknown provider is refused" "1" "$CCS" models refresh bogus
+assert_contains "naming the ones available" "Unknown provider 'bogus'" "$("$CCS" models refresh bogus 2>&1 || true)"
+assert_exit "a keyless provider is refused" "1" "$CCS" models refresh qwen
+assert_contains "pointing at the key" "ccs config set qwen api_key" "$("$CCS" models refresh qwen 2>&1 || true)"
+assert_contains "the native login by name has nothing to pick" "Native login" "$("$CCS" models refresh claude 2>&1)"
+assert_exit "one provider at most" "1" "$CCS" models refresh zai kimi
+# Active on the native login: its table returns early, the others still run
+"$CCS" use claude >/dev/null 2>&1
+out=$("$CCS" models refresh 2>&1)
+assert_contains "a native active login still refreshes the others" "Re-picked zai / auto → glm-5.6" "$out"
+assert_contains "kimi too" "Re-picked kimi" "$out"
+unset FAKE_LLM_CALLS
 latest_default
 teardown
 

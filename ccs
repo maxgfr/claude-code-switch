@@ -2134,7 +2134,9 @@ ${C_BOLD}COMMANDS${C_RESET}
     launch  (run) [args...]     Launch claude with active provider env vars
     with <provider>[/<model>]   Launch once with another provider (see USAGE)
     env                         Print export statements for current shell
-    models [refresh|clear]      Show / refresh the context windows ccs will use
+    models [refresh|clear]      Show / refresh the context windows ccs will use;
+                                refresh also re-picks every model=auto provider
+    models refresh <provider>   Refresh one provider, active or not
     notify on [terminal]        Desktop notifications when Claude needs you
     notify off|status|test      terminal: auto (default), ghostty, iterm2,
                                 kitty, wezterm, warp, macos, bell
@@ -2182,6 +2184,8 @@ ${C_BOLD}EXAMPLES${C_RESET}
     ccs with openrouter/openai/gpt-4o  Provider/model: split at the first slash
     eval "\$(ccs env)"                  Export vars to current shell
     ccs models                         Show the context window per model tier
+    ccs models refresh                 Ask llm-models again, every auto provider
+    ccs models refresh zai             Just zai, active or not
     ccs notify on                      Notify when Claude needs you (needs jq)
     ccs notify on iterm2               Pin the terminal instead of auto-detect
     ccs pack on privacy no-trace guard Private, no attribution, secrets guarded
@@ -2217,8 +2221,10 @@ ${C_BOLD}AUTO MODEL${C_RESET}
     catalogue first — 'ccs use openrouter auto:anthropic/'. An explicit
     opus_model= or haiku_model= still wins over its auto tier.
 
-    The pick is cached for 24 hours; 'ccs models refresh' asks again, and
-    'ccs models' shows what was picked. When llm-models gives no answer the
+    The pick is cached for 24 hours; 'ccs models refresh' asks again for
+    every provider on auto that has a key (after upgrading llm-models, run
+    it), 'ccs models refresh <provider>' for just that one, and 'ccs models'
+    shows what was picked. When llm-models gives no answer the
     last pick is kept with a warning; with nothing cached ccs refuses to
     launch and says so. Needs llm-models >= 1.4. On [anthropic], auto pins
     nothing at all — claude keeps its own defaults.
@@ -2346,7 +2352,7 @@ EOF
 }
 
 cmd_models() {
-    local action="${1:-show}" refresh="" rc=0
+    local action="${1:-show}" refresh="" target="" rc=0 skip_provider="" skip_spec=""
 
     case "$action" in
         clear)
@@ -2356,16 +2362,98 @@ cmd_models() {
             ;;
         # AUTO_REFRESH has to be set before load_state: that is where an auto
         # spec is resolved, and a refresh means asking llm-models again
-        refresh) refresh="1"; AUTO_REFRESH="1" ;;
+        refresh)
+            [ $# -le 2 ] || die "Usage: ccs models [refresh [provider]|clear]"
+            refresh="1"; AUTO_REFRESH="1"; target="${2:-}"
+            ;;
         show) ;;
-        *) die "Usage: ccs models [refresh|clear]" ;;
+        *) die "Usage: ccs models [refresh [provider]|clear]" ;;
     esac
 
+    # One named provider, as its section defines it — what `ccs with <provider>`
+    # launches — whether or not it is the active one. A pinned model gets its
+    # window refreshed, which is what a bare refresh does for the active one.
+    if [ -n "$target" ]; then
+        parse_config
+        validate_provider "$target"
+        if ! is_native "$target"; then
+            validate_api_key "$target"
+        fi
+        resolve_provider "$target"
+        if [ -z "$ACTIVE_NATIVE" ]; then
+            info "${C_BOLD}${target}${C_RESET} / ${C_CYAN}$(model_label)${C_RESET}"
+        fi
+        models_table "$refresh"
+        return
+    fi
+
     load_state || rc=$?
-    case "$rc" in
-        1) die "No active provider and no default configured." ;;
-        2) validate_api_key "$(get_cfg "_defaults" "provider")" ;;
-    esac
+    if [ "$rc" -eq 0 ]; then
+        models_table "$refresh"
+        skip_provider="$ACTIVE_PROVIDER" skip_spec="$ACTIVE_AUTO"
+    elif [ -z "$refresh" ]; then
+        case "$rc" in
+            1) die "No active provider and no default configured." ;;
+            *) validate_api_key "$(get_cfg "_defaults" "provider")" ;;
+        esac
+    fi
+    [ -n "$refresh" ] || return 0
+
+    # A refresh also re-picks every other model=auto section: `ccs with` reads
+    # those picks from the cache, where they would otherwise wait out their 24 h
+    # — the active provider's own section included, when it is pinned to
+    # something else.
+    if [ -z "${PROVIDERS+x}" ]; then
+        parse_config
+    fi
+    models_refresh_auto "$skip_provider" "$skip_spec"
+    if [ "$rc" -ne 0 ] && [ "$MODELS_REFRESH_SEEN" -eq 0 ]; then
+        info "Nothing to refresh — no usable active provider, and no model=auto provider with an API key"
+    fi
+}
+
+# models_refresh_auto <skip_provider> <skip_spec> — the bare `ccs models
+# refresh` for every section on model=auto[:filter] that can launch, one
+# `latest` call each. Skipped: native sections (nothing to pick), no base_url
+# (the Anthropic API pins nothing), no api_key (resolve_provider refuses those
+# before resolving, so their pick is never used — and the template ships five
+# keyless auto sections), and the pair the active refresh has just asked for.
+# Each provider runs in a subshell: resolve_provider fills the global ACTIVE_*
+# and AUTO_* slots and dies when nothing is cached and llm-models has no
+# answer, and neither may reach the caller or end the loop — so die is a warn
+# in there. A provider kept on its stale pick has had resolve_auto_models'
+# warning already, and gets no line here.
+MODELS_REFRESH_SEEN=0
+models_refresh_auto() {
+    local skip_provider="$1" skip_spec="$2" p spec label
+    MODELS_REFRESH_SEEN=0
+    for p in $PROVIDERS; do
+        if is_native "$p"; then
+            continue
+        fi
+        spec=$(resolve_model "$p" 2>/dev/null) || spec=""
+        if ! is_auto_model "$spec" || [ -z "$(get_base_url "$p")" ] ||
+            [ -z "$(get_cfg "$p" "api_key")" ]; then
+            continue
+        fi
+        if [ "$p" = "$skip_provider" ] && [ "$spec" = "$skip_spec" ]; then
+            continue
+        fi
+        MODELS_REFRESH_SEEN=$((MODELS_REFRESH_SEEN + 1))
+        if label=$(
+            die() { warn "$*"; exit 1; }
+            resolve_provider "$p" || exit 1
+            [ "$AUTO_SOURCE" = "llm-models" ] || exit 1
+            model_label
+        ); then
+            info "Re-picked ${C_BOLD}${p}${C_RESET} / ${C_CYAN}${label}${C_RESET}"
+        fi
+    done
+}
+
+# The `ccs models` table for ACTIVE_*, whichever path filled them
+models_table() {
+    local refresh="$1"
 
     # Native login: claude ships its own table for its own models and ccs sets
     # no window at all, so there is nothing to look up or show.
@@ -4990,7 +5078,11 @@ _ccs() {
                 1) COMPREPLY=(\$(compgen -W "get set" -- "\$cur")) ;;
                 2) COMPREPLY=(\$(compgen -W "_defaults _sync \$providers" -- "\$cur")) ;;
             esac ;;
-        models)     COMPREPLY=(\$(compgen -W "refresh clear" -- "\$cur")) ;;
+        models)
+            case \$((COMP_CWORD - i)) in
+                1) COMPREPLY=(\$(compgen -W "refresh clear" -- "\$cur")) ;;
+                2) [[ \$prev == refresh ]] && COMPREPLY=(\$(compgen -W "\$providers" -- "\$cur")) ;;
+            esac ;;
         notify)     COMPREPLY=(\$(compgen -W "on off status test" -- "\$cur")) ;;
         pack)
             case "\$prev" in
@@ -5072,7 +5164,11 @@ _ccs() {
                 1) _values 'action' get set ;;
                 2) _describe 'section' providers && _values 'section' _defaults _sync ;;
             esac ;;
-        models)     _values 'action' refresh clear ;;
+        models)
+            case \$(( CURRENT - i )) in
+                1) _values 'action' refresh clear ;;
+                2) [[ \${words[CURRENT-1]} == refresh ]] && _describe 'provider' providers ;;
+            esac ;;
         notify)     _values 'action' on off status test ;;
         pack)
             case "\${words[CURRENT-1]}" in

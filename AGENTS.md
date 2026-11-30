@@ -642,6 +642,26 @@ config.
   launch-path rule forbids: `auto → <pick>`, `auto (not resolved yet)`, or `auto (claude's default)`
 - **`AUTO_REFRESH` is set before `load_state`** in `cmd_models refresh`: the resolution runs
   inside `load_state`, so a flag set afterwards would refresh nothing
+- **A bare `models refresh` re-picks every auto section, not only the active one.** `ccs with
+  <provider>` reads its pick from the same cache, and refreshing the active provider alone left a
+  rejected pick in place for up to 24 h — even for the active provider's own section when the
+  active state is pinned to something else (issue #22). After the active table, cmd_models calls
+  `models_refresh_auto`, which walks `$PROVIDERS` and skips native sections, sections with no
+  `base_url` (Anthropic auto pins nothing), **sections with no `api_key`** (resolve_provider
+  refuses them before resolving, so their pick is never used, and the template ships five keyless
+  auto sections — five calls for providers nobody launches), and the `(provider, spec)` pair the
+  active refresh just asked for. One `latest` call per provider left. The active part no longer
+  dies on an unusable default in refresh mode: the loop is still worth running
+- **Each provider of that loop resolves in a `$(…)` subshell with `die` redefined as `warn` +
+  `exit 1`.** `resolve_provider` fills the global `ACTIVE_*`/`AUTO_*` slots and dies when nothing
+  is cached and llm-models has no answer; neither may reach the caller or end the loop. A
+  provider kept on its stale pick already got `resolve_auto_models`' warning, so the loop prints a
+  `Re-picked <p> / <model_label>` line only when `AUTO_SOURCE` is `llm-models`
+- **`models refresh <provider>` is the section, not the active state** — what `ccs with
+  <provider>` launches — whether or not it is the active one: `parse_config` +
+  `validate_provider` + `validate_api_key` + `resolve_provider`, then the same table
+  (`models_table`) a bare refresh prints for the active provider. A pinned section gets its window
+  refreshed, which is all a refresh means for a pinned model; a native one prints the native note
 - **A relaunch reuses the pick.** `relaunch_loop` re-executes the same argv hours later; the model
   resolved at the start is what `--continue` gets, which is also the only thing that makes sense
   mid-conversation
