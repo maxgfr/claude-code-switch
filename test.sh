@@ -2152,6 +2152,104 @@ assert_exit "and the status still passes through" "1" env PATH="$SHIM_DIR:$PATH"
 rm -rf "$SHIM_DIR"
 teardown
 
+# -- The key never reaches an argv (#16) --
+# With relaunch on a terminal, the `env … ANTHROPIC_AUTH_TOKEN=<key> … claude`
+# list used to become the argv of script(1) and of its `sh -c`, both alive for
+# the whole session: the key readable by any local user with `ps`. The fake
+# claude below scans the argv of every process on the system while it runs.
+# awk gets the key through ENVIRON, so the probe never puts it in an argv itself.
+printf '\033[1m[regression: no key in any argv]\033[0m\n'
+setup
+ARGV_DIR=$(mktemp -d)
+ARGV_OUT="$ARGV_DIR/probe"
+export ARGV_OUT
+cat > "$ARGV_DIR/claude" <<'SHIM'
+#!/bin/sh
+needle=${ANTHROPIC_AUTH_TOKEN:-${ANTHROPIC_API_KEY:-}}
+if [ -z "$needle" ]; then r=NOKEY
+elif ! list=$(ps -A -ww -o args= 2>/dev/null); then r=NOPS
+elif printf '%s\n' "$list" | N="$needle" awk 'index($0, ENVIRON["N"]) { f = 1 } END { exit !f }'; then r=LEAK
+else r=CLEAN; fi
+if [ -t 1 ]; then t=tty; else t=pipe; fi
+printf '%s %s\n' "$r" "$t" > "$ARGV_OUT"
+env | grep -E '^(ANTHROPIC|CLAUDE_CODE)_' >> "$ARGV_OUT" || true
+SHIM
+chmod +x "$ARGV_DIR/claude"
+# under_tty <dir> <cmd…>: run the command with <dir> first on PATH and a
+# terminal on stdout, so ccs takes the script(1) path
+under_tty() {
+    command -v script >/dev/null 2>&1 || return 1
+    local d="$1" q="" w
+    shift
+    case "$(uname -s 2>/dev/null || printf 'unknown')" in
+        Darwin|*BSD*) env PATH="$d:$PATH" script -q /dev/null "$@" ;;
+        *)
+            for w in "$@"; do q="$q '$w'"; done
+            env PATH="$d:$PATH" SHELL=/bin/sh script -q -c "$q" /dev/null
+            ;;
+    esac
+}
+# Unique, and free of quotes: util-linux script(1) got a sh_quote'd copy
+ARGV_KEY="argv-probe-$$-$(date +%s)"
+printf '%s' "$ARGV_KEY" | "$CCS" config set zai api_key >/dev/null 2>&1
+printf '%s' "sk-ant-$ARGV_KEY" | "$CCS" config set anthropic api_key >/dev/null 2>&1
+for p in zai anthropic; do
+    rm -f "$ARGV_OUT"
+    PATH="$ARGV_DIR:$PATH" "$CCS" --relaunch with "$p" -p hi </dev/null >/dev/null 2>&1 || true
+    assert_contains "$p, relaunch on a pipe: no argv carries the key" "CLEAN pipe" "$(cat "$ARGV_OUT" 2>/dev/null)"
+    rm -f "$ARGV_OUT"
+    PATH="$ARGV_DIR:$PATH" "$CCS" --no-relaunch with "$p" -p hi </dev/null >/dev/null 2>&1 || true
+    assert_contains "$p, relaunch off: no argv carries the key" "CLEAN pipe" "$(cat "$ARGV_OUT" 2>/dev/null)"
+    rm -f "$ARGV_OUT"
+    under_tty "$ARGV_DIR" "$CCS" --relaunch with "$p" -p hi </dev/null >/dev/null 2>&1 || true
+    probe=$(head -n 1 "$ARGV_OUT" 2>/dev/null || true)
+    case "$probe" in
+        *tty)
+            assert_eq "$p, relaunch on a terminal (script(1)): no argv carries the key" "CLEAN tty" "$probe"
+            ;;
+        *) printf '  \033[33mSKIP\033[0m %s, relaunch on a terminal: no usable script(1) here\n' "$p" ;;
+    esac
+done
+# The env still reaches claude, whole, on every path
+rm -f "$ARGV_OUT"
+PATH="$ARGV_DIR:$PATH" "$CCS" --relaunch with zai -p hi </dev/null >/dev/null 2>&1 || true
+out=$(cat "$ARGV_OUT" 2>/dev/null || true)
+assert_contains "claude still gets the token" "ANTHROPIC_AUTH_TOKEN=$ARGV_KEY" "$out"
+assert_contains "and the endpoint" "ANTHROPIC_BASE_URL=https://api.z.ai/api/anthropic" "$out"
+assert_contains "and the model" "ANTHROPIC_MODEL=glm-5.1" "$out"
+assert_contains "and the tiers" "ANTHROPIC_DEFAULT_HAIKU_MODEL=glm-4.7" "$out"
+rm -f "$ARGV_OUT"
+PATH="$ARGV_DIR:$PATH" "$CCS" --relaunch with anthropic -p hi </dev/null >/dev/null 2>&1 || true
+out=$(cat "$ARGV_OUT" 2>/dev/null || true)
+assert_contains "anthropic gets its API key" "ANTHROPIC_API_KEY=sk-ant-$ARGV_KEY" "$out"
+assert_not_contains "and no endpoint" "ANTHROPIC_BASE_URL" "$out"
+# Order is kept: the inherited value is unset, then the sized one set (the
+# window of the auto pick, from latest_default)
+rm -f "$ARGV_OUT"
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=1 \
+    PATH="$ARGV_DIR:$PATH" "$CCS" --relaunch with zai -p hi </dev/null >/dev/null 2>&1 || true
+assert_eq "-u then NAME=value leaves the value, not the inherited one" \
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS=204800" \
+    "$(grep '^CLAUDE_CODE_MAX_CONTEXT_TOKENS=' "$ARGV_OUT" 2>/dev/null || true)"
+# A value is exported as it is: spaces, quotes, '=' and '$' are never evaluated
+odd="k y'q\"=\$HOME;x"
+printf '%s' "$odd" | "$CCS" config set zai api_key >/dev/null 2>&1
+rm -f "$ARGV_OUT"
+PATH="$ARGV_DIR:$PATH" "$CCS" --relaunch with zai -p hi </dev/null >/dev/null 2>&1 || true
+assert_contains "an odd key arrives verbatim" "ANTHROPIC_AUTH_TOKEN=$odd" "$(cat "$ARGV_OUT" 2>/dev/null)"
+# The native login still scrubs what a stale `eval "$(ccs env)"` left behind
+for flag in --relaunch --no-relaunch; do
+    rm -f "$ARGV_OUT"
+    ANTHROPIC_AUTH_TOKEN=stale ANTHROPIC_BASE_URL=https://stale.example ANTHROPIC_MODEL=stale \
+        PATH="$ARGV_DIR:$PATH" "$CCS" "$flag" with claude -p hi </dev/null >/dev/null 2>&1 || true
+    out=$(cat "$ARGV_OUT" 2>/dev/null || true)
+    assert_contains "native, $flag: no key reaches claude" "NOKEY" "$out"
+    assert_not_contains "native, $flag: nothing ccs manages survives" "ANTHROPIC_" "$out"
+done
+rm -rf "$ARGV_DIR"
+unset ARGV_OUT
+teardown
+
 # --- Sync helpers ---------------------------------------------------------
 # The whole sync suite runs against a bare repo on disk reached over file://,
 # so it never touches the network and never needs gh. git identity is written

@@ -891,7 +891,7 @@ name.
 
 ## How it works
 
-`ccs` runs `exec env ... claude` — the env vars only exist in that child process. Your shell and `claude` are never affected.
+`ccs` sets the provider's env vars in its own process, then `exec`s `claude` — they only exist in that process and what it starts. Your shell and `claude` are never affected. The key is passed in the environment only, never on a command line: an argv is readable by every local user (`ps`), an environment only by you.
 
 ```
 claude          → normal Claude Code, no ccs involvement
@@ -899,14 +899,14 @@ ccs             → Claude Code with provider env vars (scoped to that process)
 ccs use claude  → ...and with no env vars at all: normal Claude Code, wrapped
 ```
 
-`ccs` also **scrubs conflicting inherited vars** (`env -u`) before launching: a stale `ANTHROPIC_BASE_URL` or tier model left in your shell by a previous `eval "$(ccs env)"` for another provider can't leak into the launch. Likewise, `eval "$(ccs env)"` for native Anthropic unsets the third-party tier vars it may have exported before.
+`ccs` also **scrubs conflicting inherited vars** (unsets them) before launching: a stale `ANTHROPIC_BASE_URL` or tier model left in your shell by a previous `eval "$(ccs env)"` for another provider can't leak into the launch. Likewise, `eval "$(ccs env)"` for native Anthropic unsets the third-party tier vars it may have exported before.
 
 If **no provider is configured at all** (no active provider, no API key in the defaults), `ccs` warns and launches vanilla `claude` instead of failing.
 
-With `ccs caffeine` on, the keep-awake tool is spliced into that same `exec`, between `env` and `claude` — `exec env ... caffeinate -ims claude ...` — so the sleep assertion is scoped to the claude process exactly like the env vars are, and claude's exit status still reaches your shell.
+With `ccs caffeine` on, the keep-awake tool is spliced into that same `exec`, in front of `claude` — `exec caffeinate -ims claude ...` — so the sleep assertion is scoped to the claude process exactly like the env vars are, and claude's exit status still reaches your shell.
 
 On the native login (`ccs use claude`) every variable in the table below is **unset**, not set:
-that branch of the `exec` is nothing but `env -u ... claude`, plus the keep-awake wrapper.
+that branch unsets them and `exec`s nothing but `claude`, plus the keep-awake wrapper.
 
 | Variable                      | When                                                 |
 |-------------------------------|------------------------------------------------------|
