@@ -133,7 +133,9 @@ COMMANDS
     launch  (run) [args...]     Launch claude with active provider env vars
     with <provider>[/<model>]   Launch once with another provider (see above)
     env                         Print export statements for current shell
-    models [refresh|clear]      Show / refresh the context windows ccs will use
+    models [refresh|clear]      Show / refresh the context windows ccs will use;
+                                refresh also re-picks every model=auto provider
+    models refresh <provider>   Refresh one provider, active or not
     notify on|off|status|test   Desktop notifications when Claude needs you
     pack [list]                 Reversible settings packs, and which are on
     pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous
@@ -407,8 +409,13 @@ and claude keeps its own defaults.
 
 The pick is cached for 24 hours in `~/.claude-provider/models-cache` (windows are cached 7 days;
 a model choice should follow a release faster), so a launch costs no subprocess. `ccs models` shows
-the pick and its source, `ccs models refresh` asks again. When llm-models gives no answer the last
-pick is kept with a warning; with nothing cached ccs refuses to launch rather than send an empty
+the pick and its source, `ccs models refresh` asks again — for the active provider and for every
+other section on `auto` that has a key, since `ccs with <provider>` reads those picks from the same
+cache. `ccs models refresh <provider>` asks for that one only, active or not. **After upgrading
+llm-models, run `ccs models refresh`** so every auto provider follows the new catalogue at once
+instead of whenever its 24 hours run out. When llm-models gives no answer the last
+pick is kept with a warning (for one provider of a bare refresh, too: the others are still
+re-picked); with nothing cached ccs refuses to launch rather than send an empty
 model, and the error names the fix. What gets saved by `ccs use` is the spec, never the pick: a
 relaunch a week later re-asks.
 
@@ -436,7 +443,8 @@ Inspect what it will use, per tier:
 
 ```sh
 ccs models           # context + output limit + where each number came from
-ccs models refresh   # re-resolve, ignoring the cache
+ccs models refresh   # re-resolve, ignoring the cache — and re-pick every model=auto provider
+ccs models refresh zai   # just that provider, active or not
 ccs models clear     # drop the cache
 ```
 
