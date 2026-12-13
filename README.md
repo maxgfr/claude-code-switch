@@ -70,7 +70,7 @@ The skill is [`skills/claude-code-switch/SKILL.md`](skills/claude-code-switch/SK
 leaves the command list to `ccs help`, which always matches the installed version, and carries
 what an agent cannot guess: which commands would block its own session (an interactive claude,
 `$EDITOR`), how to handle an API key without leaking it, which commands publish or overwrite and
-need the user's go-ahead (`sync init|push|pull|import`, `purge`, `autonomous`), and what to do
+need the user's go-ahead (`sync init|push|pull|import`, `purge`, `autonomous`, `bypass`), and what to do
 when `guard` or `no-trace` refuses a command. It does not install `ccs` itself — Homebrew does.
 
 ## Quick start
@@ -138,7 +138,7 @@ COMMANDS
     models refresh <provider>   Refresh one provider, active or not
     notify on|off|status|test   Desktop notifications when Claude needs you
     pack [list]                 Reversible settings packs, and which are on
-    pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous
+    pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous, bypass
     pack status <pack>          Each setting of a pack, ok or not
     caffeine on|off|status      Keep the machine awake while claude runs
     relaunch on|off|status      Wait out the usage limit, then claude --continue
@@ -564,7 +564,7 @@ A pack is a named set of documented Claude Code settings that ccs writes into
 ```sh
 ccs pack                       # Every pack: on, off or partial, with a one-line summary
 ccs pack on privacy no-trace   # Turn some on (several at once is fine)
-ccs pack on all                # Or every one
+ccs pack on all                # Or every one (except bypass, which is named)
 ccs pack status guard          # Each item of one pack, ok or not
 ccs pack off guard             # Put back what was there before
 ```
@@ -578,6 +578,7 @@ ccs pack off guard             # Put back what was there before
 | `guard` | Secrets, force pushes and wipes out of reach — in `bypassPermissions` too |
 | `quiet` | No tips, prompt suggestions or plugin suggestions |
 | `autonomous` | Long unattended runs that do not stall (turns `guard` on) |
+| `bypass` | No prompts: commands and edits run without asking, Claude asks no questions (turns `guard` on) |
 
 ### privacy
 
@@ -648,6 +649,19 @@ plugin (`cc-plugin-you-should-know@builtin`) off.
 (a question left unanswered goes on with what was selected) and `fileCheckpointingEnabled` (so
 `/rewind` can undo). Nobody is watching, so it **needs `guard`**: `pack on autonomous` turns it on, and
 `pack off guard` is refused while `autonomous` is on. Overnight, add `ccs caffeine on`.
+
+### bypass
+
+Claude stops asking before it runs a command or edits a file: `permissions.defaultMode="bypassPermissions"`
+makes every session start in that mode, and `skipDangerousModePermissionPrompt=true` skips the
+confirmation Claude Code shows when it does. A deny rule on `AskUserQuestion` removes the other
+thing that waits on you — the multiple-choice question Claude asks mid-task, which no permission
+mode covers — so Claude picks for itself and goes on. Nothing asks any more, so it **needs `guard`**, like
+`autonomous`: the deny rules and the Bash hook still refuse secrets, force pushes and wipes in that
+mode. `Shift+Tab` still switches one session back to a mode that asks.
+
+It is **never part of `pack on all`** — skipping every confirmation has to be asked for by name.
+`pack off all` does turn it off, and gives back the mode you had before.
 
 ### How it stays reversible
 

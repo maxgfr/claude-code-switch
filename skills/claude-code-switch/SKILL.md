@@ -1,6 +1,6 @@
 ---
 name: claude-code-switch
-description: Drive claude-code-switch (`ccs`) — switch Claude Code between providers (native login, Anthropic API, OpenRouter, DeepSeek, Z.AI, Kimi, Qwen, MiniMax, any Anthropic-compatible endpoint) and models, apply reversible settings packs (privacy, no-trace, guard, quiet, autonomous), back up and sync ~/.claude to a gist or private repo, keep the machine awake, relaunch after the usage limit, and diagnose the install. Use when the user mentions ccs or claude-code-switch, wants another provider or model for Claude Code (including a headless one-off from this session, or several in parallel), wants less telemetry or no Claude attribution in commits and PRs, wants secrets guarded under bypassPermissions, wants their Claude Code config on another machine, or wants a long run to survive sleep and usage limits.
+description: Drive claude-code-switch (`ccs`) — switch Claude Code between providers (native login, Anthropic API, OpenRouter, DeepSeek, Z.AI, Kimi, Qwen, MiniMax, any Anthropic-compatible endpoint) and models, apply reversible settings packs (privacy, no-trace, guard, quiet, autonomous, bypass), back up and sync ~/.claude to a gist or private repo, keep the machine awake, relaunch after the usage limit, and diagnose the install. Use when the user mentions ccs or claude-code-switch, wants another provider or model for Claude Code (including a headless one-off from this session, or several in parallel), wants less telemetry or no Claude attribution in commits and PRs, wants secrets guarded under bypassPermissions, wants their Claude Code config on another machine, or wants a long run to survive sleep and usage limits.
 license: MIT
 metadata:
   author: maxgfr
@@ -123,9 +123,10 @@ apply to claude sessions started afterwards, not the current one.
 | `guard` | Read/Edit deny credential stores and `.env`; a Bash hook refuses secret reads, force pushes, `rm -r` on `/` or `~`, `curl \| sh`, unsigned commits — in `bypassPermissions` too |
 | `quiet` | No spinner tips, prompt or plugin suggestions |
 | `autonomous` | Continue after the usage limit, a question left 10 min goes on; turns `guard` on |
+| `bypass` | No permission prompts (`bypassPermissions` by default), `AskUserQuestion` denied; turns `guard` on; never part of `all` |
 
-- `autonomous` changes how the user's sessions behave — confirm before turning
-  it on. `pack off guard` is refused while `autonomous` is on.
+- `autonomous` and `bypass` change how the user's sessions behave — confirm
+  before turning either on. `pack off guard` is refused while one of them is on.
 - Do not hand-edit a key a pack owns in `~/.claude/settings.json`; `ccs doctor`
   reports the drift, `ccs pack on <pack>` re-applies, `ccs pack off` reverts.
 - Whether chats train Claude is an account setting, not a pack:

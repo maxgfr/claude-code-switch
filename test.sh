@@ -1082,7 +1082,8 @@ assert_eq "quiet: other plugins kept" "true" "$(jq -r '.enabledPlugins["x@y"]' "
 assert_eq "autonomous: continues after the limit" "true" "$(jq -r '.autoContinueAtUsageLimit' "$SETTINGS")"
 assert_eq "other keys preserved" "opus x" "$(jq -r '"\(.model) \(.env.FOO)"' "$SETTINGS")"
 out=$("$CCS" pack)
-assert_not_contains "list: nothing partial any more" "partial" "$out"
+# bypass is never part of `on all`; the user's bypassPermissions makes it partial
+assert_not_contains "list: nothing partial any more" "partial" "$(printf '%s\n' "$out" | grep -v bypass)"
 assert_contains "status of one pack names each item" "permissions.deny has Read(**/.env)" "$("$CCS" pack status guard)"
 assert_contains "doctor lists them" "packs on: privacy no-trace guard quiet autonomous" "$("$CCS" doctor 2>&1 || true)"
 assert_not_contains "and no longer warns about bypassPermissions" "without the guard pack" "$("$CCS" doctor 2>&1 || true)"
@@ -1108,6 +1109,33 @@ assert_contains "autonomous turns guard on" "on      guard" "$("$CCS" pack | sed
 assert_exit "guard cannot go before autonomous" "1" "$CCS" pack off guard
 "$CCS" pack off autonomous >/dev/null 2>&1
 assert_exit "then it can" "0" "$CCS" pack off guard
+teardown
+
+printf '\033[1m[pack bypass]\033[0m\n'
+setup
+SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+mkdir -p "$TEST_CONFIG_DIR/.claude"
+printf '%s\n' '{"model":"opus","permissions":{"defaultMode":"acceptEdits"}}' > "$SETTINGS"
+cp "$SETTINGS" "$TEST_CONFIG_DIR/before.json"
+"$CCS" pack on all >/dev/null 2>&1
+assert_eq "on all leaves the permission mode alone" "acceptEdits" "$(jq -r '.permissions.defaultMode' "$SETTINGS")"
+assert_eq "and skips the bypass warning" "null" "$(jq -r '.skipDangerousModePermissionPrompt' "$SETTINGS")"
+"$CCS" pack off all >/dev/null 2>&1
+out=$("$CCS" pack on bypass 2>&1)
+assert_contains "bypass turns guard on" "bypass needs guard" "$out"
+assert_eq "bypass: no permission prompts" "bypassPermissions" "$(jq -r '.permissions.defaultMode' "$SETTINGS")"
+assert_eq "bypass: no start-up confirmation" "true" "$(jq -r '.skipDangerousModePermissionPrompt' "$SETTINGS")"
+assert_eq "guard's deny rules sit next to it" "true" "$(jq '.permissions.deny | index("Read(~/.ssh/**)") != null' "$SETTINGS")"
+assert_eq "bypass: Claude asks no questions" "true" "$(jq '.permissions.deny | index("AskUserQuestion") != null' "$SETTINGS")"
+"$CCS" pack off bypass >/dev/null 2>&1
+assert_eq "off bypass takes its deny rule only" "false true" \
+    "$(jq -r '"\(.permissions.deny | index("AskUserQuestion") != null) \(.permissions.deny | index("Read(~/.ssh/**)") != null)"' "$SETTINGS")"
+"$CCS" pack on bypass >/dev/null 2>&1
+assert_exit "guard cannot go before bypass" "1" "$CCS" pack off guard
+assert_not_contains "doctor: guarded, no warning" "without the guard pack" "$("$CCS" doctor 2>&1 || true)"
+"$CCS" pack off all >/dev/null 2>&1
+assert_eq "off all gives the previous mode back" \
+    "$(jq -S . "$TEST_CONFIG_DIR/before.json")" "$(jq -S . "$SETTINGS")"
 teardown
 
 printf '\033[1m[pack off keeps what the user changed]\033[0m\n'

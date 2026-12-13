@@ -563,7 +563,14 @@ config.
   an entry, a name, a README section — and `case` lines in `pack_on_one` only for its notes
 - **No path in two packs.** `off` of one would restore a value the other still wants. `privacy`
   owns what goes to Anthropic, `no-trace` what goes to git/GitHub, so `attribution.sessionUrl` is
-  `no-trace`'s
+  `no-trace`'s. `guard` adds to `permissions.deny`, `bypass` sets `permissions.defaultMode`:
+  same parent, different paths, and `prune` only drops a parent once it is empty. Both also
+  `add` to `permissions.deny`: allowed, because `add` records and removes item by item
+- **`$PACK_EXPLICIT` is what `on all` skips.** `bypass` turns every permission prompt off
+  (`permissions.defaultMode=bypassPermissions`, `skipDangerousModePermissionPrompt=true`, both
+  checked against the binary) and denies `AskUserQuestion`, the multiple-choice prompt no
+  permission mode covers, so it has to be named. `pack_expand` drops those names on the
+  `forward` order only: `off all` still reverts them. Like `autonomous`, it `needs` guard
 - **The first `on` records, later ones do not.** `packs-state.json` holds, per pack, `set:
   [{path, value, had, prev}]` and `add: [{path, items}]` — `items` only the ones ccs actually
   added, so a deny rule the user already had is never removed. `had` tells "absent" from

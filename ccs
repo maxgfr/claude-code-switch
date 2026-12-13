@@ -2209,7 +2209,7 @@ ${C_BOLD}COMMANDS${C_RESET}
     notify off|status|test      terminal: auto (default), ghostty, iterm2,
                                 kitty, wezterm, warp, macos, bell
     pack [list]                 Reversible settings packs, and which are on
-    pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous
+    pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous, bypass
     pack status <pack>          Each setting of a pack, ok or not
     caffeine on|off|status      Keep the machine awake while claude runs
     relaunch on|off|status      Wait out the usage limit, then claude --continue
@@ -2385,6 +2385,9 @@ ${C_BOLD}PACKS${C_RESET}
         autonomous  continue after the usage limit, a question left 10 min
                     goes on without you; turns guard on, which then cannot be
                     turned off before it
+        bypass      no permission prompts (bypassPermissions by default) and
+                    no multiple-choice questions (AskUserQuestion denied);
+                    turns guard on. Never part of 'pack on all'
 
     Your prompts and code still reach Anthropic — that is how the model
     answers. Whether they train Claude is an account setting:
@@ -3291,7 +3294,9 @@ cmd_notify() {
 # No path may appear in two packs: `off` of one would undo the other.
 
 PACKS_STATE_FILE="${CONFIG_DIR}/packs-state.json"
-PACK_NAMES="privacy no-trace guard quiet autonomous"
+PACK_NAMES="privacy no-trace guard quiet autonomous bypass"
+# Packs `all` does not turn on: they have to be named. `off all` still reverts them.
+PACK_EXPLICIT="bypass"
 PRIVACY_TRAINING_URL="https://claude.ai/settings/data-privacy-controls"
 # Deliberately not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC in privacy: it also
 # turns off the auto-updater, and missing security fixes is not privacy.
@@ -3355,6 +3360,17 @@ PACKS='{
       [["switchModelsOnFlag"], true],
       [["askUserQuestionTimeout"], "10m"],
       [["fileCheckpointingEnabled"], true]
+    ]
+  },
+  "bypass": {
+    "about": "No prompts: tool calls run without asking, Claude asks no questions",
+    "needs": ["guard"],
+    "set": [
+      [["permissions", "defaultMode"], "bypassPermissions"],
+      [["skipDangerousModePermissionPrompt"], true]
+    ],
+    "add": [
+      [["permissions", "deny"], ["AskUserQuestion"]]
     ]
   }
 }'
@@ -3488,6 +3504,10 @@ pack_on_one() {
         autonomous)
             printf '    Waits out the usage limit and continues; a question left 10 min goes on without you\n'
             printf '    Overnight? Add %sccs caffeine on%s so the machine stays awake\n' "${C_BOLD}" "${C_RESET}" ;;
+        bypass)
+            printf '    Claude no longer asks before running a command or editing a file\n'
+            printf '    Nor asks you to pick an option (AskUserQuestion): it decides and goes on\n'
+            printf '    guard still refuses secrets, force pushes and wipes; Shift+Tab changes mode per session\n' ;;
     esac
 }
 
@@ -3551,7 +3571,16 @@ pack_expand() {
     local order="$1" n out=""
     shift
     for n in $PACK_NAMES; do
-        case " $* " in *" $n "*|*" all "*) out="$out $n" ;; esac
+        case " $* " in
+            *" $n "*) out="$out $n" ;;
+            *" all "*)
+                # `on all` skips what must be asked for by name
+                if [ "$order" = "reverse" ]; then
+                    out="$out $n"
+                else
+                    case " $PACK_EXPLICIT " in *" $n "*) ;; *) out="$out $n" ;; esac
+                fi ;;
+        esac
     done
     # shellcheck disable=SC2086  # one name per word
     if [ "$order" = "reverse" ]; then
@@ -5205,7 +5234,7 @@ _ccs() {
         'env:Print export statements for the current shell'
         'models:Show the context windows ccs will use'
         'notify:Desktop notifications when Claude needs you'
-        'pack:Reversible settings packs: privacy, no-trace, guard, quiet, autonomous'
+        'pack:Reversible settings packs: privacy, no-trace, guard, quiet, autonomous, bypass'
         'caffeine:Keep the machine awake while claude runs'
         'relaunch:Wait out the usage limit, then claude --continue'
         'sync:Back up ~/.claude to a gist or repo'
