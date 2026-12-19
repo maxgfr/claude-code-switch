@@ -18,7 +18,7 @@ a flag. Not installed? `brew install maxgfr/tap/claude-code-switch`.
 
 ## Look before changing anything
 
-All read-only, no network, safe to run any time:
+Choose the smallest diagnostic needed. A first run can initialize the config. Automatic model selection can refresh the cache or contact the provider. Keep private remote URLs and config values out of the reply.
 
 ```sh
 ccs status          # provider, model, context window, caffeine, relaunch (key masked)
@@ -53,7 +53,8 @@ then sends one call with an empty prompt. This recipe uses no arrays and runs
 the same in sh, bash and zsh: one file per call, `wait`, then read each one.
 
 ```sh
-dir=$(mktemp -d); i=0
+dir=$(mktemp -d) || exit 1
+i=0
 for prompt in "Summarize src/a.c" "Summarize src/b.c" "Summarize src/c.c"; do
   i=$((i + 1)); printf '%s\n' "$prompt" > "$dir/$i.prompt"
   ccs with zai/glm-5.3-flash -p "$prompt" --output-format json \
@@ -63,13 +64,14 @@ wait
 for f in "$dir"/*.json; do
   n=${f%.json}; echo "== $(cat "$n.prompt")"
   if [ ! -s "$f" ]; then echo "FAILED, no output: see $n.err"
-  elif jq -e .is_error "$f" > /dev/null; then echo "FAILED: $(jq -r .result "$f")"
+  elif ! jq -e 'type == "object" and .is_error == false and (.result | type == "string")' "$f" >/dev/null 2>&1; then
+    echo "FAILED: inspect $f and $n.err locally"
   else jq -r .result "$f"; fi
 done
 ```
 
 A failed call (`is_error` true, e.g. a 429 "not in plan") is reported to the
-user or retried alone on another model — never rerun the whole batch.
+user or retried alone on an authorized alternative — never rerun the whole batch.
 
 Run from Claude Code, Codex or OpenCode (ccs reads `CLAUDECODE`, `OPENCODE`,
 `CODEX_THREAD_ID` / `CODEX_CI` or `AI_AGENT` from your environment), ccs
@@ -125,8 +127,8 @@ apply to claude sessions started afterwards, not the current one.
 | `autonomous` | Continue after the usage limit, a question left 10 min goes on; turns `guard` on |
 | `bypass` | No permission prompts (`bypassPermissions` by default), `AskUserQuestion` denied; turns `guard` on; never part of `all` |
 
-- `autonomous` and `bypass` change how the user's sessions behave — confirm
-  before turning either on. `pack off guard` is refused while one of them is on.
+- `autonomous` and `bypass` change how the user's sessions behave — require explicit authorization
+  for either, including `autonomous` via `ccs pack on all`. `pack off guard` is refused while one of them is on.
 - Do not hand-edit a key a pack owns in `~/.claude/settings.json`; `ccs doctor`
   reports the drift, `ccs pack on <pack>` re-applies, `ccs pack off` reverts.
 - Whether chats train Claude is an account setting, not a pack:
@@ -144,7 +146,7 @@ apply to claude sessions started afterwards, not the current one.
 
 An allow-list of `~/.claude` (CLAUDE.md, settings.json, agents, commands,
 skills, output-styles, hooks, plugin manifests) to a gist or private repo.
-Transcripts, history and credentials never leave; a secret scan gates every push.
+The default scope excludes transcripts and history. Review the dry run and included files before publishing. Custom settings, hooks and commands can contain private material despite the secret scan.
 
 - **Ask first**, these publish or overwrite: `sync init --gist-new` /
   `--repo-new <name>` (creates a GitHub resource — prefer a private repo),
