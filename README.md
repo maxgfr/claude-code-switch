@@ -144,7 +144,7 @@ COMMANDS
     relaunch on|off|status      Wait out the usage limit, then claude --continue
     sync <subcommand>           Back up ~/.claude to a gist or repo
     doctor                      Check the install: claude, tools, config, hooks
-    reset                       Clear active provider (back to vanilla claude)
+    reset                       Back to plain claude: forget what 'use' chose
     purge                       Remove all ccs data (~/.claude-provider/)
     help                        Show help
     version                     Show version
@@ -174,8 +174,8 @@ SYNC SUBCOMMANDS
 # Switch provider
 ccs use claude                        # Native login — exactly like running claude
 ccs use anthropic                     # Anthropic API with your own key — latest Opus (model=opus)
-ccs use anthropic claude-opus-4-6     # Override model
-ccs use openrouter openai/gpt-4o     # OpenRouter with specific model
+ccs use anthropic sonnet              # Override model
+ccs use openrouter openai/gpt-4o      # OpenRouter with specific model
 ccs use deepseek deepseek-reasoner   # DeepSeek, one model pinned
 ccs use zai                          # Z.AI — the latest GLM per tier, picked by llm-models
 ccs use zai glm-5.1                  # ...or one pinned
@@ -215,7 +215,7 @@ All providers expose an Anthropic-compatible Messages API endpoint, confirmed wo
 |--------------|-----------------------------------------------------------|----------------------------------|
 | `claude`     | *(nothing injected — claude's own login)*                 | *(claude's own default)*         |
 | `anthropic`  | `https://api.anthropic.com` *(your API key)*              | `opus` *(Claude Code's alias)*   |
-| `openrouter` | `https://openrouter.ai/api`                               | `anthropic/claude-sonnet-4`      |
+| `openrouter` | `https://openrouter.ai/api`                               | `anthropic/claude-sonnet-5.6`    |
 | `deepseek`   | `https://api.deepseek.com/anthropic`                      | `auto`                           |
 | `zai`        | `https://api.z.ai/api/anthropic`                          | `auto`                           |
 | `kimi`       | `https://api.moonshot.ai/anthropic`                       | `auto`                           |
@@ -312,7 +312,7 @@ model=opus
 [openrouter]
 base_url=https://openrouter.ai/api
 api_key=sk-or-v1-your-key-here
-model=anthropic/claude-sonnet-4
+model=anthropic/claude-sonnet-5.6
 
 [zai]
 base_url=https://api.z.ai/api/anthropic
@@ -667,6 +667,8 @@ It is **never part of `pack on all`** — skipping every confirmation has to be 
 
 - The first `ccs pack on <name>` records the previous value of every item in
   `~/.claude-provider/packs-state.json`; turning it on again re-applies without re-recording.
+- Files are written in place of the old one, never half-written, with the mode they had. A
+  `settings.json` that is a symlink (dotfiles) stays one; so does `~/.claude-provider/config`.
 - `ccs pack off <name>` restores each value — **except one you changed since**, which is yours. A
   deny rule you already had before `guard` is never removed; neither is a hook of yours.
 - No setting belongs to two packs, so turning one off never undoes another.
@@ -1001,12 +1003,12 @@ The provider and model chosen with `ccs use` are persisted in `~/.claude-provide
 works across shell sessions. The key, endpoint and tier models are read from the config at every
 launch, so editing `api_key=` is enough — no need to run `ccs use` again. With `model=auto` it is
 the spec that is persisted, and the pick is resolved again at every launch (from the 24-hour cache
-when it is fresh). Run `ccs reset` to clear
-the active provider, or `ccs purge` to remove all ccs data.
+when it is fresh). Run `ccs reset` to go
+back to plain `claude` (keys stay in the config), or `ccs purge` to remove all ccs data.
 
 Everything ccs owns lives in `~/.claude-provider/`: `config`, `active`, `models-cache`,
 `hooks/` (notify, sync, packs), `packs-state.json`, `sync/` (the git working copy) and `sync-backup/` (the snapshots taken
-before a restore). `ccs reset` only clears `active`; `ccs purge` removes the lot.
+before a restore). `ccs reset` clears `active` and the default that `ccs use` saved with it (one you set by hand to another provider stays); `ccs purge` removes the lot.
 
 ## Contributing
 

@@ -3472,6 +3472,138 @@ assert_eq "and the auto sync is back" "true" \
 rm -rf "$SHIM_DIR"
 teardown
 
+# -- A settings write follows links, keeps the mode, and is undone exactly --
+printf '\033[1m[regression: settings writes]\033[0m\n'
+setup
+SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+DOTFILES="$TEST_CONFIG_DIR/dotfiles"
+mkdir -p "$TEST_CONFIG_DIR/.claude" "$DOTFILES"
+printf '{"permissions":{"allow":["Bash(ls)"],"deny":[]},"env":{},"attribution":{}}\n' > "$DOTFILES/settings.json"
+chmod 640 "$DOTFILES/settings.json"
+before=$(jq -c . "$DOTFILES/settings.json")
+ln -s ../dotfiles/settings.json "$SETTINGS"
+"$CCS" pack on guard privacy no-trace >/dev/null 2>&1
+assert_eq "pack on keeps settings.json a link" "true" "$([ -L "$SETTINGS" ] && echo true || echo false)"
+assert_contains "and writes through it" "DISABLE_TELEMETRY" "$(cat "$DOTFILES/settings.json")"
+assert_eq "with the file mode it had" "640" \
+    "$(stat -c '%a' "$DOTFILES/settings.json" 2>/dev/null || stat -f '%A' "$DOTFILES/settings.json")"
+"$CCS" pack off all >/dev/null 2>&1
+assert_eq "pack off gives back empty containers too" "$before" "$(jq -c . "$SETTINGS")"
+assert_eq "and leaves no temp file behind" "settings.json" "$(ls -A "$DOTFILES")"
+CFG="$TEST_CONFIG_DIR/.claude-provider/config"
+mv "$CFG" "$DOTFILES/ccs-config"
+ln -s "$DOTFILES/ccs-config" "$CFG"
+printf 'test-key-123' | "$CCS" config set zai api_key >/dev/null 2>&1
+"$CCS" use zai >/dev/null 2>&1
+assert_eq "the config stays a link through config set and use" "true" "$([ -L "$CFG" ] && echo true || echo false)"
+assert_contains "and its target has the key" "api_key=test-key-123" "$(cat "$DOTFILES/ccs-config")"
+teardown
+
+# An empty settings.json is what a crash or a `touch` leaves. `jq empty` calls
+# it valid, and every write then produced nothing at all while saying it worked.
+setup
+SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+mkdir -p "$TEST_CONFIG_DIR/.claude"
+: > "$SETTINGS"
+"$CCS" notify on >/dev/null 2>&1
+assert_eq "notify on installs its hook in an empty settings.json" "1" \
+    "$(jq '.hooks.Notification | length' "$SETTINGS")"
+: > "$SETTINGS"
+assert_contains "pack lists over an empty settings.json" "guard" "$("$CCS" pack list 2>&1)"
+assert_exit "pack on works on an empty settings.json" "0" "$CCS" pack on guard
+assert_contains "and guard is really on" "on (" "$("$CCS" pack status guard 2>&1)"
+printf '[]\n' > "$SETTINGS"
+assert_exit "a settings.json that is no object is refused" "1" "$CCS" notify on
+assert_eq "and left as it was" "[]" "$(cat "$SETTINGS")"
+teardown
+
+# A hook the user added next to ours, in the same entry, is theirs
+setup
+SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+add_sibling() {
+    jq --arg ev "$1" '.hooks[$ev][0].hooks += [{"type":"command","command":"/usr/local/bin/mine"}]' \
+        "$SETTINGS" > "$SETTINGS.new" && mv "$SETTINGS.new" "$SETTINGS"
+}
+"$CCS" notify on >/dev/null 2>&1
+add_sibling Notification
+"$CCS" notify on >/dev/null 2>&1
+assert_eq "notify on again keeps the user's hook in the same entry" "true" \
+    "$(jq '[.hooks.Notification[].hooks[].command] | index("/usr/local/bin/mine") != null' "$SETTINGS")"
+"$CCS" notify off >/dev/null 2>&1
+assert_eq "notify off removes ours only" '["/usr/local/bin/mine"]' \
+    "$(jq -c '[.hooks.Notification[]?.hooks[].command]' "$SETTINGS")"
+teardown
+
+# -- EDITOR may carry arguments, as git and crontab accept --
+printf '\033[1m[regression: EDITOR with arguments]\033[0m\n'
+setup
+printf '#!/bin/sh\nprintf "%%s|" "$@"\n' > "$TEST_CONFIG_DIR/my-editor"
+chmod +x "$TEST_CONFIG_DIR/my-editor"
+out=$(EDITOR="$TEST_CONFIG_DIR/my-editor --wait" "$CCS" config 2>&1 || true)
+assert_eq "config runs EDITOR with its arguments" "--wait|$TEST_CONFIG_DIR/.claude-provider/config|" "$out"
+teardown
+
+# -- reset really goes back to plain claude --
+# `use` also writes [_defaults], so removing the active file alone left the next
+# launch on the very provider that was just reset.
+printf '\033[1m[regression: reset]\033[0m\n'
+setup
+set_all_keys "test-key-123"
+RS_DIR=$(mktemp -d)
+printf '#!/bin/sh\nenv | grep "^ANTHROPIC_" || echo NOTHING_INJECTED\n' > "$RS_DIR/claude"
+chmod +x "$RS_DIR/claude"
+"$CCS" use zai >/dev/null 2>&1
+"$CCS" reset >/dev/null 2>&1
+out=$(PATH="$RS_DIR:$PATH" "$CCS" -p hi 2>/dev/null)
+assert_eq "after reset a launch injects nothing" "NOTHING_INJECTED" "$out"
+assert_eq "the key is kept" "test-key-123" "$("$CCS" config get zai api_key)"
+rm -rf "$RS_DIR"
+teardown
+
+# -- Section headers with a trailing comment are the same section everywhere --
+printf '\033[1m[regression: commented section headers]\033[0m\n'
+setup
+CFG="$TEST_CONFIG_DIR/.claude-provider/config"
+printf '[_defaults] # mine\nprovider=claude\nmodel=\n[claude]\nnative=true\n[zai] # work\nbase_url=https://api.z.ai/api/anthropic\napi_key=k\n' > "$CFG"
+"$CCS" config set zai model glm-5.1 >/dev/null 2>&1
+assert_eq "config set does not add a second section" "1" "$(grep -c '^\[zai\]' "$CFG")"
+"$CCS" use zai >/dev/null 2>&1
+assert_eq "use saves the default" "zai" "$("$CCS" config get _defaults provider)"
+assert_not_contains "doctor does not call them skipped" "skipped by the parser" "$("$CCS" doctor 2>&1 || true)"
+teardown
+
+# -- The weekly reset can fall in the next year --
+printf '\033[1m[regression: relaunch across the new year]\033[0m\n'
+setup
+relaunch_shim "You've hit your weekly limit · resets Jan 2 at 9am (Europe/Berlin)"
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/sh\necho "$1" >> "%s/slept"\n' "$RL_DIR" > "$RL_DIR/sleep"
+chmod +x "$RL_DIR/sleep"
+# 2026-12-31 09:00 Europe/Berlin: two days to go. The year of "now" put the
+# reset in January 2026, so claude was started again at once, over and over.
+out=$(CCS_RELAUNCH_NOW=1798704000 PATH="$RL_DIR:$PATH" "$CCS" --relaunch -p hi 2>&1 || true)
+assert_contains "a January reset seen in December is two days away" "in 48h 00m" "$out"
+rm -rf "$RL_DIR"
+# A limit that is still there after an immediate relaunch must not become a
+# loop of back-to-back API calls
+relaunch_shim "$RL_MSG"
+cat > "$RL_DIR/claude" <<SHIM
+#!/bin/sh
+echo x >> "$RL_DIR/runs"
+[ "\$(wc -l < "$RL_DIR/runs")" -lt 3 ] || exit 0
+echo "$RL_MSG"
+exit 1
+SHIM
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/sh\necho "$1" >> "%s/slept"\n' "$RL_DIR" > "$RL_DIR/sleep"
+chmod +x "$RL_DIR/sleep"
+# 2026-09-02 03:00 Europe/Berlin, after the reset
+CCS_RELAUNCH_NOW=1788310800 PATH="$RL_DIR:$PATH" "$CCS" --relaunch -p hi >/dev/null 2>&1 || true
+assert_eq "the second immediate relaunch waits a minute first" "60" \
+    "$(awk '{ s += $1 } END { print s + 0 }' "$RL_DIR/slept" 2>/dev/null || echo 0)"
+rm -rf "$RL_DIR"
+teardown
+
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
 SKILL="$(dirname "$CCS")/skills/claude-code-switch/SKILL.md"

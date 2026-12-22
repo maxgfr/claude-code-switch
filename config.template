@@ -76,7 +76,7 @@ model=opus
 [openrouter]
 base_url=https://openrouter.ai/api
 api_key=
-model=anthropic/claude-sonnet-4
+model=anthropic/claude-sonnet-5.6
 
 [deepseek]
 base_url=https://api.deepseek.com/anthropic

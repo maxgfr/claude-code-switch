@@ -21,7 +21,8 @@ a flag. Not installed? `brew install maxgfr/tap/claude-code-switch`.
 Choose the smallest diagnostic needed. A first run can initialize the config. Automatic model selection can refresh the cache or contact the provider. Keep private remote URLs and config values out of the reply.
 
 ```sh
-ccs status          # provider, model, context window, caffeine, relaunch (key masked)
+ccs status          # provider, model, context window, caffeine, relaunch (key masked);
+                    # exit 1 "No active provider" = nothing chosen yet, launches use the native login
 ccs doctor          # ok / warn / fail per check; exit 1 only when something is broken
 ccs pack            # every pack: on, off or partial
 ccs pack status guard
@@ -169,7 +170,7 @@ The default scope excludes transcripts and history. Review the dry run and inclu
 
 ## Undo
 
-- `ccs reset` clears the active provider (back to plain `claude`).
+- `ccs reset` goes back to plain `claude`; keys stay in the config.
 - `ccs pack off all`, `ccs notify off`, `ccs sync hooks off`, `ccs sync off`.
 - `ccs purge` deletes `~/.claude-provider/` — keys, sync state, snapshots. Never
   without the user asking. It keeps pack settings in `settings.json`; run

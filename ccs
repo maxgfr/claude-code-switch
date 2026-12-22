@@ -73,6 +73,8 @@ AUTO_HAIKU_ID="" AUTO_HAIKU_MODEL="" AUTO_HAIKU_CTX="" AUTO_HAIKU_OUT=""
 # tomorrow lands further out than this, the message was read late and the reset
 # has already happened — relaunch instead of sleeping through the day.
 RELAUNCH_STALE_AFTER=21600                    # 6 hours
+RELAUNCH_WEEKLY_WINDOW=691200                 # 8 days, the longest wait a dated reset can mean
+RELAUNCH_RETRY_AFTER=60                       # seconds, when an immediate relaunch hits the limit again
 
 # --- Sync constants ---
 SYNC_DIR="${CONFIG_DIR}/sync"                 # git working copy mirroring the remote
@@ -146,6 +148,31 @@ sh_quote() {
         esac
     done
     printf "'%s'" "${out}${s}"
+}
+
+# Replace a file with <tmp>, for every file the user may also manage by hand.
+# Symlinks are followed: a settings.json or config linked from a dotfiles
+# checkout stays a link. The new content is written next to the real file, with
+# its mode, then renamed over it, so an interruption never leaves half a file.
+replace_file() {
+    local tmp="$1" target="$2" link new hops=0
+    while [ -L "$target" ] && [ "$hops" -lt 40 ]; do
+        link=$(readlink "$target")
+        case "$link" in
+            /*) target="$link" ;;
+            *)  target="$(dirname "$target")/$link" ;;
+        esac
+        hops=$((hops + 1))
+    done
+    new="${target}.ccs.$$"
+    if { [ ! -e "$target" ] || cp -p "$target" "$new"; } 2>/dev/null \
+        && ( umask 077; cat "$tmp" > "$new" ) 2>/dev/null \
+        && mv -f "$new" "$target" 2>/dev/null; then
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$new" "$tmp"
+    die "could not write $target — it was left as it was"
 }
 
 mask_key() {
@@ -385,7 +412,7 @@ model=opus
 [openrouter]
 base_url=https://openrouter.ai/api
 api_key=
-model=anthropic/claude-sonnet-4
+model=anthropic/claude-sonnet-5.6
 
 [deepseek]
 base_url=https://api.deepseek.com/anthropic
@@ -1169,7 +1196,8 @@ cmd_config() {
     case "$sub" in
         "")
             require_config
-            "${EDITOR:-vi}" "$CONFIG_FILE"
+            # Through sh, like git: EDITOR="code --wait" is a command, not a file name
+            sh -c "${EDITOR:-vi} \"\$@\"" "${EDITOR:-vi}" "$CONFIG_FILE"
             ;;
         get) config_get_cmd "$@" ;;
         set) config_set_cmd "$@" ;;
@@ -1229,13 +1257,13 @@ write_defaults() {
     # is remote-supplied text and must reach the file as the bytes it is.
     CCS_DEF_PROVIDER="$provider" CCS_DEF_MODEL="$model" awk '
         BEGIN { p = ENVIRON["CCS_DEF_PROVIDER"]; m = ENVIRON["CCS_DEF_MODEL"] }
-        /^[ \t]*\[_defaults\][ \t]*$/     { in_d = 1; print; next }
+        /^[ \t]*\[_defaults\]/            { in_d = 1; print; next }
         /^[ \t]*\[/                       { in_d = 0; print; next }
         in_d && /^[ \t]*provider[ \t]*=/  { print "provider=" p; next }
         in_d && /^[ \t]*model[ \t]*=/     { print "model=" m; next }
         { print }
     ' "$CONFIG_FILE" > "$tmpfile"
-    mv "$tmpfile" "$CONFIG_FILE"
+    replace_file "$tmpfile" "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
 }
 
@@ -1582,7 +1610,12 @@ relaunch_target() {
         # a year away. The recording is always read after the session ended, so
         # "in the past" is the ordinary case, and the old +1 year turned an hour
         # of lateness into 365 days of waiting.
-        [ "$t" -gt "$now" ] || t="$now"
+        # Except around New Year: "resets Jan 2", read on Dec 31, is next
+        # January. A weekly window is what tells the two apart.
+        if [ "$t" -le "$now" ]; then
+            t=$(date_to_epoch "$(printf '%s-%02d-%02d %02d:%02d' "$((y + 1))" "$mon" "$d" "$h" "$m")" "$tz") || return 1
+            [ $((t - now)) -le "$RELAUNCH_WEEKLY_WINDOW" ] || t="$now"
+        fi
     else
         ymd=$(date_at "$now" %Y-%m-%d "$tz") || return 1
         t=$(date_to_epoch "$(printf '%s %02d:%02d' "$ymd" "$h" "$m")" "$tz") || return 1
@@ -1721,7 +1754,7 @@ relaunch_arm_trap() {
 # Exits with claude's status whenever there is nothing to wait for. Returns
 # (so the caller execs as usual) only when nothing here can record a tty.
 relaunch_loop() {
-    local reset rest clock mdate tz target now when has_resume past i n w rc
+    local reset rest clock mdate tz target now when has_resume past i n w rc immediate=0
     if [ -t 1 ] && ! command -v script >/dev/null 2>&1; then
         warn "relaunch is on but script(1) is missing — running claude without it"
         return 0
@@ -1755,8 +1788,16 @@ relaunch_loop() {
         [ -z "$mdate" ] || when="$mdate at $clock"
         [ -z "$tz" ] || when="$when ($tz)"
         if [ "$target" -le "$now" ]; then
-            note "Usage limit hit, and ${C_BOLD}${when}${C_RESET} has already passed — relaunching now."
+            if [ "$immediate" -eq 0 ]; then
+                immediate=1
+                note "Usage limit hit, and ${C_BOLD}${when}${C_RESET} has already passed — relaunching now."
+            else
+                # Still limited right after that: never loop on back-to-back calls
+                target=$((now + RELAUNCH_RETRY_AFTER))
+                note "Still at the usage limit — trying again in $(fmt_duration "$RELAUNCH_RETRY_AFTER"). Ctrl-C to give up."
+            fi
         else
+            immediate=0
             note "Usage limit hit — relaunching at ${C_BOLD}${when}${C_RESET}, in $(fmt_duration $((target - now))). Ctrl-C to give up."
             if [ -z "$CAFFEINE_CMD" ]; then
                 warn "caffeine is off — if the machine sleeps before then, so does the wait (try --caffeine)"
@@ -2215,7 +2256,7 @@ ${C_BOLD}COMMANDS${C_RESET}
     relaunch on|off|status      Wait out the usage limit, then claude --continue
     sync <subcommand>           Back up ~/.claude to a gist or repo (see below)
     doctor                      Check the install: claude, tools, config, hooks
-    reset                       Clear active provider (back to vanilla claude)
+    reset                       Back to plain claude: forget what 'use' chose
     purge                       Remove all ccs data (~/.claude-provider/)
     help                        Show this help
     version                     Show version
@@ -2243,7 +2284,7 @@ ${C_BOLD}EXAMPLES${C_RESET}
     ccs use anthropic                  API key, billed per token (subscription: claude)
     ccs use zai                        Switch to Z.AI (saved as default)
     ccs                                Launch claude with active provider
-    ccs use openrouter gpt-4o          Switch to OpenRouter with specific model
+    ccs use openrouter openai/gpt-4o   Switch to OpenRouter with specific model
     ccs use zai auto                   Let llm-models pick the newest GLM per tier
     ccs use openrouter auto:anthropic/ Same, among the ids matching a filter
     ccs config set zai api_key         Paste a key, hidden, no shell history
@@ -2669,7 +2710,7 @@ doctor_config() {
     parse_config 2>/dev/null || true
     # Section headers the parser refuses: anything but [a-zA-Z0-9_] inside the brackets
     bad=$(grep -E '^[[:space:]]*\[' "$CONFIG_FILE" 2>/dev/null \
-          | grep -vE '^[[:space:]]*\[[A-Za-z0-9_]+\][[:space:]]*$' || true)
+          | grep -vE '^[[:space:]]*\[[A-Za-z0-9_]+\]' || true)
     if [ -n "$bad" ]; then
         n=$(printf '%s\n' "$bad" | wc -l | tr -d ' ')
         doctor_warn "config: $n section header(s) skipped by the parser: $(printf '%s' "$bad" | tr '\n' ' ')"
@@ -2921,11 +2962,25 @@ cmd_doctor() {
 }
 
 cmd_reset() {
-    if [ -f "$ACTIVE_FILE" ]; then
-        rm -f "$ACTIVE_FILE"
+    local dp was=""
+    if read_active 2>/dev/null; then was="$ACTIVE_PROVIDER"; fi
+    rm -f "$ACTIVE_FILE"
+    parse_config
+    dp=$(get_cfg "_defaults" "provider")
+    # `use` saved the provider as the default too, and a launch falls back on
+    # it: without this the next `ccs` runs on the provider just reset. A default
+    # that names another provider was set by hand, and stays.
+    if [ -n "$was" ] && [ -n "$dp" ] && [ "$dp" != "$was" ] && ! is_native "$dp"; then
+        info "Reset complete — launches use your default provider, $dp"
+        return
+    fi
+    if is_native claude; then
+        write_defaults claude ""
+    else
+        write_defaults "" ""
     fi
     info "Reset complete — no active provider"
-    printf '    Running %sclaude%s now uses your native Anthropic setup\n' "${C_BOLD}" "${C_RESET}"
+    printf '    %sccs%s now runs claude on its own login, like claude itself\n' "${C_BOLD}" "${C_RESET}"
 }
 
 cmd_purge() {
@@ -2978,35 +3033,42 @@ CCS_HOOK_MARKER="/.claude-provider/hooks/"
 settings_prepare() {
     require_jq
     mkdir -p "$CLAUDE_DIR"
-    if [ -f "$CLAUDE_SETTINGS" ]; then
+    if [ -f "$CLAUDE_SETTINGS" ] && ! settings_blank; then
         jq empty "$CLAUDE_SETTINGS" 2>/dev/null || \
             die "$CLAUDE_SETTINGS is not valid JSON — fix it before letting ccs write to it"
+        jq -e 'type == "object"' "$CLAUDE_SETTINGS" >/dev/null 2>&1 || \
+            die "$CLAUDE_SETTINGS is not a JSON object — fix it before letting ccs write to it"
         cp "$CLAUDE_SETTINGS" "$SETTINGS_BACKUP"
     else
         printf '{}\n' > "$CLAUDE_SETTINGS"
     fi
 }
 
-settings_set_key() {
-    local key="$1" value="$2" tmpfile
-    tmpfile=$(mktemp)
-    jq --arg k "$key" --arg v "$value" '.[$k] = $v' "$CLAUDE_SETTINGS" > "$tmpfile"
-    mv "$tmpfile" "$CLAUDE_SETTINGS"
+# An empty file — a crash, a `touch` — passes `jq empty`, and every program run
+# on it then writes nothing at all. It holds no setting, so it reads as {}.
+settings_blank() {
+    ! grep -q '[^[:space:]]' "$CLAUDE_SETTINGS" 2>/dev/null
 }
 
-# settings_attach_hook <event> <script> [matcher] — idempotent: an entry for
-# this exact script is replaced, never duplicated; every other entry is preserved.
+# Drop the hooks matching `ours` from an event's entries, and the entries that
+# leaves empty. A user's own hook in the same entry stays.
+JQ_UNHOOK='def unhook(ours): [.[]
+    | if ((try .hooks catch null) | type) == "array" and any(.hooks[]; ours)
+      then .hooks |= map(select(ours | not)) | select(.hooks != [])
+      else . end];'
+
+# settings_attach_hook <event> <script> [matcher] — idempotent: a hook for
+# this exact script is replaced, never duplicated; every other one is preserved.
 settings_attach_hook() {
     local event="$1" script="$2" matcher="${3:-}" tmpfile
     tmpfile=$(mktemp)
-    jq --arg ev "$event" --arg cmd "$script" --arg m "$matcher" '
+    jq --arg ev "$event" --arg cmd "$script" --arg m "$matcher" "$JQ_UNHOOK"'
         .hooks = (.hooks // {})
-        | .hooks[$ev] = ([(.hooks[$ev] // [])[]
-            | select([.hooks[]?.command // "" | . == $cmd] | any | not)]
+        | .hooks[$ev] = (((.hooks[$ev] // []) | unhook((.command? // "") == $cmd))
             + [(if $m == "" then {} else {matcher: $m} end)
                + {"hooks":[{"type":"command","command":$cmd}]}])
     ' "$CLAUDE_SETTINGS" > "$tmpfile"
-    mv "$tmpfile" "$CLAUDE_SETTINGS"
+    replace_file "$tmpfile" "$CLAUDE_SETTINGS"
 }
 
 # settings_detach_hooks <command-substring> <event>... — drop matching entries
@@ -3018,15 +3080,14 @@ settings_detach_hooks() {
     [ -f "$CLAUDE_SETTINGS" ] || return 0
     for event in "$@"; do
         tmpfile=$(mktemp)
-        jq --arg ev "$event" --arg m "$marker" '
-            def ours: [.hooks[]?.command // "" | contains($m)] | any;
+        jq --arg ev "$event" --arg m "$marker" "$JQ_UNHOOK"'
             if ((.hooks | type) == "object") and ((.hooks[$ev] | type) == "array") then
-                .hooks[$ev] = [.hooks[$ev][] | select(ours | not)]
+                .hooks[$ev] |= unhook((.command? // "") | contains($m))
                 | (if .hooks[$ev] == [] then del(.hooks[$ev]) else . end)
                 | (if .hooks == {} then del(.hooks) else . end)
             else . end
         ' "$CLAUDE_SETTINGS" > "$tmpfile"
-        mv "$tmpfile" "$CLAUDE_SETTINGS"
+        replace_file "$tmpfile" "$CLAUDE_SETTINGS"
     done
 }
 
@@ -3157,7 +3218,7 @@ notify_cleanup_legacy() {
             if $prev == "__ABSENT__" then del(.preferredNotifChannel)
             else .preferredNotifChannel = $prev end
         ' "$CLAUDE_SETTINGS" > "$tmpfile"
-        mv "$tmpfile" "$CLAUDE_SETTINGS"
+        replace_file "$tmpfile" "$CLAUDE_SETTINGS"
     fi
     rm -f "$NOTIFY_STATE_FILE"
 }
@@ -3384,7 +3445,11 @@ pack_require_name() {
 
 # The current settings, or {} when there are none yet
 pack_settings() {
-    if [ -f "$CLAUDE_SETTINGS" ]; then cat "$CLAUDE_SETTINGS"; else printf '{}'; fi
+    if [ -f "$CLAUDE_SETTINGS" ] && ! settings_blank; then
+        cat "$CLAUDE_SETTINGS"
+    else
+        printf '{}'
+    fi
 }
 
 pack_state() {
@@ -3440,7 +3505,7 @@ pack_write_settings() {
     local tmpfile
     tmpfile=$(mktemp)
     jq "$@" "$CLAUDE_SETTINGS" > "$tmpfile"
-    mv "$tmpfile" "$CLAUDE_SETTINGS"
+    replace_file "$tmpfile" "$CLAUDE_SETTINGS"
 }
 
 pack_write_state() {
@@ -3469,10 +3534,15 @@ pack_on_one() {
         # shellcheck disable=SC2016  # jq programs, not shell
         pack_write_state --arg n "$name" --argjson e "$(jq --argjson pk "$pk" '
             def present($p): try (getpath($p[:-1]) | has($p[-1])) catch false;
+            # How many leading levels of $p were there already: off removes the
+            # containers ccs made, never an empty one the user had
+            def kept($p): . as $d
+                | first(range(($p | length) - 1; -1; -1) | select(. as $i
+                    | $i == 0 or (try ($d | getpath($p[:$i])) catch null) != null));
             {set: [($pk.set // [])[] as [$p, $v]
-                    | {path: $p, value: $v, had: present($p), prev: getpath($p)}],
+                    | {path: $p, value: $v, had: present($p), prev: getpath($p), keep: kept($p)}],
              add: [($pk.add // [])[] as [$p, $items] | (getpath($p) // []) as $cur
-                    | {path: $p, items: [$items[] | select(. as $i | $cur | any(.[]; . == $i) | not)]}]}
+                    | {path: $p, had: present($p), keep: kept($p), items: [$items[] | select(. as $i | $cur | any(.[]; . == $i) | not)]}]}
         ' "$CLAUDE_SETTINGS")" '.[$n] = $e'
     fi
     # shellcheck disable=SC2016  # a jq program, not shell
@@ -3531,19 +3601,19 @@ pack_off_one() {
         if pack_is_on "$name"; then
             # shellcheck disable=SC2016  # a jq program, not shell
             pack_write_settings --argjson e "$(pack_state | jq --arg n "$name" '.[$n]')" '
-                def prune($p):
-                    if ($p | length) == 0 then .
-                    elif getpath($p) == {} or getpath($p) == [] then delpaths([$p]) | prune($p[:-1])
+                def prune($p; $keep):
+                    if ($p | length) <= $keep then .
+                    elif getpath($p) == {} or getpath($p) == [] then delpaths([$p]) | prune($p[:-1]; $keep)
                     else . end;
                 reduce $e.set[] as $s (.;
                     if getpath($s.path) != $s.value then .
                     elif $s.had then setpath($s.path; $s.prev)
-                    else delpaths([$s.path]) | prune($s.path[:-1]) end)
+                    else delpaths([$s.path]) | prune($s.path[:-1]; $s.keep // 0) end)
                 | reduce $e.add[] as $a (.;
                     if (getpath($a.path) | type) == "array" then
                         setpath($a.path; [getpath($a.path)[]
                             | select(. as $x | $a.items | any(.[]; . == $x) | not)])
-                        | prune($a.path)
+                        | if $a.had == true then . else prune($a.path; $a.keep // 0) end
                     else . end)
             '
         fi
@@ -4025,7 +4095,7 @@ config_set() {
     require_config
     tmp=$(mktemp)
     CCS_SET_VALUE="$value" awk -v sec="$section" -v k="$key" '
-        BEGIN { v = ENVIRON["CCS_SET_VALUE"]; srx = "^[ \t]*\\[" sec "\\][ \t]*$"; krx = "^[ \t]*" k "[ \t]*=" }
+        BEGIN { v = ENVIRON["CCS_SET_VALUE"]; srx = "^[ \t]*\\[" sec "\\]"; krx = "^[ \t]*" k "[ \t]*=" }
         $0 ~ srx { in_s = 1; seen = 1; print; next }
         /^[ \t]*\[/ {
             if (in_s && !done) { print k "=" v; done = 1 }
@@ -4038,7 +4108,7 @@ config_set() {
             if (!seen) { printf "\n[%s]\n%s=%s\n", sec, k, v }
         }
     ' "$CONFIG_FILE" > "$tmp"
-    mv "$tmp" "$CONFIG_FILE"
+    replace_file "$tmp" "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
     # Keep the already-parsed view consistent for the rest of this run
     eval "$(cfg_var "$section" "$key")=\"\$value\""

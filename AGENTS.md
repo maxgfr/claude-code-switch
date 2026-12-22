@@ -316,7 +316,10 @@ config.
   message was read late, not that the reset is far away**: the recording is always parsed after the
   session ended, so the user quitting after the printed reset is the ordinary case. A dated reset
   in the past now relaunches immediately — the old +1 year turned an hour of lateness into 365 days
-  of waiting. A clock-only reset still rolls to tomorrow, since "resets 1am" said at 11pm really is
+  of waiting — unless the same date next year is within `RELAUNCH_WEEKLY_WINDOW` (8 days), which is
+  what "resets Jan 2" means on December 31. An immediate relaunch that hits the limit again waits
+  `RELAUNCH_RETRY_AFTER` (60 s) before the next one, so no reading of the date can loop on API
+  calls. A clock-only reset still rolls to tomorrow, since "resets 1am" said at 11pm really is
   tomorrow, but only while the roll lands within `RELAUNCH_STALE_AFTER` (6 h); the window it belongs
   to is a few hours wide, so anything further out is a stale message and relaunches now. `CCS_RELAUNCH_NOW` freezes "now" **for the test suite only**, same
   contract as `CCS_OSRELEASE`
@@ -572,14 +575,20 @@ config.
   permission mode covers, so it has to be named. `pack_expand` drops those names on the
   `forward` order only: `off all` still reverts them. Like `autonomous`, it `needs` guard
 - **The first `on` records, later ones do not.** `packs-state.json` holds, per pack, `set:
-  [{path, value, had, prev}]` and `add: [{path, items}]` — `items` only the ones ccs actually
+  [{path, value, had, prev, keep}]` and `add: [{path, items, had, keep}]` — `items` only the ones ccs actually
   added, so a deny rule the user already had is never removed. `had` tells "absent" from
   "explicitly null", so `off` deletes rather than writing `null`, then `prune`s the parents it
-  emptied
+  emptied, down to `keep` — the levels that existed before, so an empty `"deny": []` or `"env": {}`
+  of the user's comes back. Absent `keep` / `had` (state from an older ccs): the old behaviour
 - **`off` restores only what still reads ccs's value**, the `PREV_CHANNEL` rule of notify
 - **Names are validated in the main shell** (`pack_validate`) before `$(pack_expand …)`: a `die`
   inside command substitution only ends the subshell, which used to let `pack on privacy bogus`
   print success having done nothing. Nothing is written when one name is wrong
+- **Every write to `settings.json` or the config goes through `replace_file`**: it follows symlinks
+  (a plain `mv` replaced a dotfiles link with a copy), keeps the mode, and renames a complete file
+  over the old one. `settings_blank` makes an empty file read as `{}`: `jq empty` accepts it, and
+  every program run on it then wrote nothing while reporting success
+- **`JQ_UNHOOK` removes hooks, not entries**: a user's own hook next to ours in one entry stays
 - `settings_attach_hook` takes an optional matcher (third argument); empty keeps the old shape
 - **Hooks exit 2 with the reason on stderr**, which blocks the tool call in every permission mode
   — verified live with `claude -p --permission-mode bypassPermissions`, as were the deny rules.
