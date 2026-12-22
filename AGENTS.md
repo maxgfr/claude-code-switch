@@ -97,6 +97,12 @@ thing. It now checks validity first and says what the user has to clean up by ha
   A config that already had a provider called `claude` (a corporate proxy, a reseller) otherwise
   gained a second one on the first command after upgrading, whose `native=true` won at parse time
   and silently discarded the configured endpoint
+- **"Cannot be read" is never "empty".** `config_readable` (called in `main` before every command but
+  help, version, completion, doctor and purge), `settings_readable` and `pack_check` stop a command
+  before it writes or deletes: `grep` and `cat` fail on such a file the way they do on an empty one,
+  so `pack on` once replaced an unreadable `settings.json` with `{}`. For the same reason every
+  rewrite checks its `jq` or `awk` (`settings_rewrite`, `config_set`): under `||` or `if` a function
+  runs without `set -e`, and an empty result would be renamed over the file
 - `cmd_status` reports a state file that names no provider instead of exiting non-zero with no
   output: `read_active` accepts a file cut short by a full disk or a Ctrl-C, and `load_state` then
   returns non-zero into a bare call that `set -e` turned into a silent death

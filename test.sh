@@ -1171,6 +1171,89 @@ assert_eq "and leaves the file alone" '{"model":"opus",}' "$(cat "$SETTINGS")"
 assert_exit "list refuses invalid JSON" "1" "$CCS" pack
 teardown
 
+# -- "Cannot be read" is not "empty" --
+# A settings.json without read permission was taken for an empty one and replaced
+# with {}, the config had a [claude] section added at every command, and the
+# state of the packs was forgotten, with the values that `pack off` gives back.
+printf '\033[1m[regression: files that cannot be read]\033[0m\n'
+if [ "$(id -u)" -eq 0 ]; then
+    printf '  \033[33mSKIP\033[0m root reads every file\n'
+else
+    setup
+    SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+    CFG="$TEST_CONFIG_DIR/.claude-provider/config"
+    STATE="$TEST_CONFIG_DIR/.claude-provider/packs-state.json"
+    HOOKS="$TEST_CONFIG_DIR/.claude-provider/hooks"
+    # content_of <file> — what it holds, whatever its mode, which it keeps
+    content_of() { chmod 600 "$1"; cat "$1"; chmod 200 "$1"; }
+    # refuses <file> <ccs arguments...> — exit 1, names the file, changes nothing
+    refuses() {
+        local file="$1" before out rc=0
+        shift
+        before=$(content_of "$file")
+        out=$("$CCS" "$@" 2>&1) || rc=$?
+        assert_eq "'$*' stops when it cannot read $(basename "$file")" "1" "$rc"
+        assert_contains "'$*' names it" "cannot read $file" "$out"
+        assert_eq "'$*' leaves it as it was" "$before" "$(content_of "$file")"
+    }
+    mkdir -p "$TEST_CONFIG_DIR/.claude"
+    printf '{"model":"original","promptSuggestionEnabled":true}\n' > "$SETTINGS"
+    "$CCS" notify on >/dev/null 2>&1
+    "$CCS" pack on guard quiet >/dev/null 2>&1
+    chmod 200 "$SETTINGS"
+    refuses "$SETTINGS" pack on privacy
+    refuses "$SETTINGS" pack off quiet
+    refuses "$SETTINGS" pack list
+    refuses "$SETTINGS" notify on
+    refuses "$SETTINGS" notify off
+    refuses "$SETTINGS" sync hooks off
+    assert_eq "the notify script its hook runs is still there" "true" "$([ -x "$HOOKS/notify.sh" ] && echo true || echo false)"
+    assert_contains "doctor says so" "settings.json cannot be read" "$("$CCS" doctor 2>&1 || true)"
+    chmod 600 "$SETTINGS"
+
+    chmod 200 "$STATE"
+    refuses "$STATE" pack on privacy
+    refuses "$STATE" pack off guard
+    refuses "$STATE" pack off quiet
+    refuses "$STATE" pack list
+    assert_eq "the guard script is still there" "true" "$([ -x "$HOOKS/pack-guard.sh" ] && echo true || echo false)"
+    assert_contains "doctor says so about the packs" "packs-state.json cannot be read" "$("$CCS" doctor 2>&1 || true)"
+    chmod 600 "$STATE"
+    assert_exit "once it can be read, the pack goes off" "0" "$CCS" pack off quiet
+    assert_eq "and the user's value is back" "true" "$(jq '.promptSuggestionEnabled' "$SETTINGS")"
+
+    # A config from before native mode is the one that gets a section added
+    printf '[_defaults]\nprovider=zai\n[zai]\napi_key=k\n' > "$CFG"
+    chmod 200 "$CFG"
+    refuses "$CFG" status
+    refuses "$CFG" config set zai model glm-5.1
+    refuses "$CFG" use zai
+    assert_contains "doctor says so about the config" "config: cannot be read" "$("$CCS" doctor 2>&1 || true)"
+    chmod 600 "$CFG"
+
+    chmod 200 "$SETTINGS"
+    out=$("$CCS" purge 2>&1 || true)
+    assert_contains "purge warns about hooks it cannot see" "cannot read $SETTINGS" "$out"
+    assert_contains "and still purges" "all ccs data removed" "$out"
+    chmod 600 "$SETTINGS"
+    teardown
+fi
+
+# An empty state file: the pack was applied and what it replaced written nowhere
+setup
+SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+mkdir -p "$TEST_CONFIG_DIR/.claude"
+printf '{"promptSuggestionEnabled":true}\n' > "$SETTINGS"
+: > "$TEST_CONFIG_DIR/.claude-provider/packs-state.json"
+"$CCS" pack on quiet >/dev/null 2>&1
+"$CCS" pack off quiet >/dev/null 2>&1
+assert_eq "an empty packs state does not lose the user's value" "true" "$(jq '.promptSuggestionEnabled' "$SETTINGS")"
+printf 'oops\n' > "$TEST_CONFIG_DIR/.claude-provider/packs-state.json"
+out=$("$CCS" pack on quiet 2>&1 || true)
+assert_contains "one that is not JSON is refused by name" "packs-state.json, or it is not a JSON object" "$out"
+assert_eq "and left as it was" "oops" "$(cat "$TEST_CONFIG_DIR/.claude-provider/packs-state.json")"
+teardown
+
 # pack_hook <pack> <tool> <command> -> the hook's exit status (2 = refused)
 pack_hook() {
     local rc=0
@@ -3545,6 +3628,37 @@ assert_contains "and guard is really on" "on (" "$("$CCS" pack status guard 2>&1
 printf '[]\n' > "$SETTINGS"
 assert_exit "a settings.json that is no object is refused" "1" "$CCS" notify on
 assert_eq "and left as it was" "[]" "$(cat "$SETTINGS")"
+teardown
+
+# A jq or an awk that fails has written nothing, or half: that is not the result.
+# In the automatic sync set -e is off, so an empty settings.json took its place.
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+"$CCS" notify on >/dev/null 2>&1
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir -p "$OTHER" "$TEST_CONFIG_DIR/broken"
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf 'from B\n' > "$OTHER/.claude/commands/b.md"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/sh\ncase "$*" in *"--arg ev "*) exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v jq)" > "$TEST_CONFIG_DIR/broken/jq"
+printf '#!/bin/sh\nexit 1\n' > "$TEST_CONFIG_DIR/broken/awk"
+chmod +x "$TEST_CONFIG_DIR/broken/jq" "$TEST_CONFIG_DIR/broken/awk"
+before=$(cat "$TEST_CONFIG_DIR/.claude-provider/config")
+rc=0
+out=$(PATH="$TEST_CONFIG_DIR/broken:$PATH" "$CCS" config set zai model glm-9 2>&1) || rc=$?
+assert_eq "config set fails when awk does" "1" "$rc"
+assert_contains "and says so" "model was not changed" "$out"
+assert_eq "with the config as it was" "$before" "$(cat "$TEST_CONFIG_DIR/.claude-provider/config")"
+rm "$TEST_CONFIG_DIR/broken/awk"
+rc=0
+out=$(CCS_SYNC_BATCH=1 PATH="$TEST_CONFIG_DIR/broken:$PATH" "$CCS" sync pull 2>&1) || rc=$?
+assert_eq "a restore whose jq fails is no success" "1" "$rc"
+assert_contains "it says so" "could not rewrite $CLAUDE_HOME/settings.json" "$out"
+assert_eq "and settings.json is not emptied" "opus" "$(jq -r '.model' "$CLAUDE_HOME/settings.json")"
 teardown
 
 # A hook the user added next to ours, in the same entry, is theirs

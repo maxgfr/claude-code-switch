@@ -968,7 +968,7 @@ actually broken. Its only network call is a `git ls-remote` on the sync remote, 
 bounded by the same 5 s budget as the auto sync and never prompting for a password:
 
 - **fail** — `claude` missing from `PATH`; the active provider has no key or is gone from the
-  config; `~/.claude/settings.json` is not valid JSON; a ccs hook in it points to a script that no
+  config; that config, `~/.claude/settings.json` or the state of the packs cannot be read; `~/.claude/settings.json` is not valid JSON; a ccs hook in it points to a script that no
   longer exists (regenerate with `ccs notify on` / `ccs sync hooks on`, or detach with `off`); the
   sync remote does not exist or refuses git's credentials — with the fix: create it
   (`ccs sync init --repo-new <name>`), correct the URL (`ccs config set _sync remote <url>`), or

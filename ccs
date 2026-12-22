@@ -207,12 +207,21 @@ mask_key() {
 
 # --- Config parser ---
 
+# A config that cannot be read is not an empty one: no provider, no key, no
+# sync remote, and a section to add.
+config_readable() {
+    if [ -e "$CONFIG_FILE" ] && [ ! -r "$CONFIG_FILE" ]; then
+        die "cannot read $CONFIG_FILE — nothing was changed. Check its permissions"
+    fi
+}
+
 # Parse the INI config file into cfg_<section>_<key> variables
 # Also builds PROVIDERS list (space-separated, excluding _defaults)
 parse_config() {
     if [ ! -f "$CONFIG_FILE" ]; then
         return 1
     fi
+    config_readable
 
     local current_section="" line key value
     PROVIDERS=""
@@ -483,7 +492,7 @@ TMPL
     # otherwise gain a second [claude] on the first command after upgrading,
     # whose native=true wins at parse time and silently discards the endpoint,
     # key and model the user had configured.
-    if [ -f "$CONFIG_FILE" ] &&
+    if [ -f "$CONFIG_FILE" ] && [ -r "$CONFIG_FILE" ] &&
         ! grep -qE '^[[:space:]]*native[[:space:]]*=' "$CONFIG_FILE" &&
         ! grep -qE '^[[:space:]]*\[claude\]' "$CONFIG_FILE"; then
         printf '\n# Native login — exactly what running claude on its own does.\n[claude]\nnative=true\n' \
@@ -1276,7 +1285,7 @@ write_defaults() {
         in_d && /^[ \t]*provider[ \t]*=/  { print "provider=" p; next }
         in_d && /^[ \t]*model[ \t]*=/     { print "model=" m; next }
         { print }
-    ' "$CONFIG_FILE" > "$tmpfile"
+    ' "$CONFIG_FILE" > "$tmpfile" || { rm -f "$tmpfile"; die "could not rewrite $CONFIG_FILE — it was left as it was"; }
     replace_file "$tmpfile" "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
 }
@@ -2814,6 +2823,10 @@ doctor_settings() {
         doctor_ok "no $shown — nothing for ccs to have touched"
         return 0
     fi
+    if [ ! -r "$CLAUDE_SETTINGS" ]; then
+        doctor_fail "$shown cannot be read — check its permissions"
+        return 0
+    fi
     if ! command -v jq >/dev/null 2>&1; then
         if grep -qF "$CCS_HOOK_MARKER" "$CLAUDE_SETTINGS" 2>/dev/null; then
             doctor_warn "$shown has ccs hooks, but jq is missing so they cannot be checked"
@@ -2852,6 +2865,10 @@ doctor_packs() {
     local n state ok total on=""
     command -v jq >/dev/null 2>&1 || return 0
     if [ -f "$CLAUDE_SETTINGS" ] && ! jq empty "$CLAUDE_SETTINGS" 2>/dev/null; then
+        return 0
+    fi
+    if [ -e "$PACKS_STATE_FILE" ] && ! jq -e -s 'all(type == "object")' "$PACKS_STATE_FILE" >/dev/null 2>&1; then
+        doctor_fail "$(tilde "$PACKS_STATE_FILE") cannot be read, or is not a JSON object — 'ccs pack off' needs it to give your values back"
         return 0
     fi
     for n in $PACK_NAMES; do
@@ -2982,16 +2999,22 @@ doctor_nested() {
 cmd_doctor() {
     printf '\n'
     doctor_tools
-    doctor_caffeine
-    doctor_relaunch
-    doctor_nested
+    if [ -r "$CONFIG_FILE" ]; then
+        doctor_caffeine
+        doctor_relaunch
+        doctor_nested
+    fi
     doctor_perm "$CONFIG_DIR" 700
     doctor_perm "$CONFIG_FILE" 600
     doctor_perm "$ACTIVE_FILE" 600
-    doctor_config
+    if [ -r "$CONFIG_FILE" ]; then
+        doctor_config
+    else
+        doctor_fail "config: cannot be read — check the permissions of $(tilde "$CONFIG_FILE")"
+    fi
     doctor_settings
     doctor_packs
-    doctor_sync
+    [ ! -r "$CONFIG_FILE" ] || doctor_sync
     printf '\n'
     if [ "$DOCTOR_FAILED" = "1" ]; then
         printf '  %sSomething needs fixing — see the fail lines above.%s\n\n' "${C_RED}" "${C_RESET}"
@@ -3025,7 +3048,9 @@ cmd_reset() {
 cmd_purge() {
     # Detach every ccs hook first — otherwise ~/.claude/settings.json would
     # reference scripts that no longer exist.
-    if [ -f "$CLAUDE_SETTINGS" ] && grep -qF "$CCS_HOOK_MARKER" "$CLAUDE_SETTINGS" 2>/dev/null; then
+    if [ -f "$CLAUDE_SETTINGS" ] && [ ! -r "$CLAUDE_SETTINGS" ]; then
+        warn "cannot read $CLAUDE_SETTINGS — remove the ccs hooks from it manually, if it has any"
+    elif [ -f "$CLAUDE_SETTINGS" ] && grep -qF "$CCS_HOOK_MARKER" "$CLAUDE_SETTINGS" 2>/dev/null; then
         if ! command -v jq >/dev/null 2>&1; then
             warn "jq not found — remove the ccs hooks from $CLAUDE_SETTINGS manually"
         elif ! jq empty "$CLAUDE_SETTINGS" >/dev/null 2>&1; then
@@ -3067,20 +3092,43 @@ require_jq() {
 # Any hook command pointing into ~/.claude-provider/hooks/ is ccs-generated
 CCS_HOOK_MARKER="/.claude-provider/hooks/"
 
+# "Cannot be read" is not "empty", nor "has no ccs hook": it stops the command
+# before anything is written or deleted.
+settings_readable() {
+    if [ -e "$CLAUDE_SETTINGS" ] && { [ ! -f "$CLAUDE_SETTINGS" ] || [ ! -r "$CLAUDE_SETTINGS" ]; }; then
+        die "cannot read $CLAUDE_SETTINGS — nothing was changed. Check its permissions"
+    fi
+}
+
 # Refuse to touch a broken settings.json (it silently disables ALL Claude Code
 # settings), and keep a copy of what was there before ccs got involved.
 settings_prepare() {
     require_jq
+    settings_readable
     mkdir -p "$CLAUDE_DIR"
     if [ -f "$CLAUDE_SETTINGS" ] && ! settings_blank; then
         jq empty "$CLAUDE_SETTINGS" 2>/dev/null || \
             die "$CLAUDE_SETTINGS is not valid JSON — fix it before letting ccs write to it"
         jq -e 'type == "object"' "$CLAUDE_SETTINGS" >/dev/null 2>&1 || \
             die "$CLAUDE_SETTINGS is not a JSON object — fix it before letting ccs write to it"
-        cp "$CLAUDE_SETTINGS" "$SETTINGS_BACKUP"
+        cp "$CLAUDE_SETTINGS" "$SETTINGS_BACKUP" || \
+            die "could not copy $CLAUDE_SETTINGS to $SETTINGS_BACKUP — nothing was changed"
     else
         printf '{}\n' > "$CLAUDE_SETTINGS"
     fi
+}
+
+# settings_rewrite <jq arguments...> — run a jq program on settings.json and
+# write the result back. A program that fails, or a full disk, must not leave
+# its empty output there: set -e is off in any function called under || or if.
+settings_rewrite() {
+    local tmpfile
+    tmpfile=$(mktemp) || die "could not create a temporary file — $CLAUDE_SETTINGS was left as it was"
+    if ! jq "$@" "$CLAUDE_SETTINGS" > "$tmpfile" || [ ! -s "$tmpfile" ]; then
+        rm -f "$tmpfile"
+        die "could not rewrite $CLAUDE_SETTINGS — it was left as it was"
+    fi
+    replace_file "$tmpfile" "$CLAUDE_SETTINGS"
 }
 
 # An empty file — a crash, a `touch` — passes `jq empty`, and every program run
@@ -3099,34 +3147,33 @@ JQ_UNHOOK='def unhook(ours): [.[]
 # settings_attach_hook <event> <script> [matcher] — idempotent: a hook for
 # this exact script is replaced, never duplicated; every other one is preserved.
 settings_attach_hook() {
-    local event="$1" script="$2" matcher="${3:-}" tmpfile
-    tmpfile=$(mktemp)
-    jq --arg ev "$event" --arg cmd "$script" --arg m "$matcher" "$JQ_UNHOOK"'
+    local event="$1" script="$2" matcher="${3:-}"
+    # shellcheck disable=SC2016  # a jq program, not shell
+    settings_rewrite --arg ev "$event" --arg cmd "$script" --arg m "$matcher" "$JQ_UNHOOK"'
         .hooks = (.hooks // {})
         | .hooks[$ev] = (((.hooks[$ev] // []) | unhook((.command? // "") == $cmd))
             + [(if $m == "" then {} else {matcher: $m} end)
                + {"hooks":[{"type":"command","command":$cmd}]}])
-    ' "$CLAUDE_SETTINGS" > "$tmpfile"
-    replace_file "$tmpfile" "$CLAUDE_SETTINGS"
+    '
 }
 
 # settings_detach_hooks <command-substring> <event>... — drop matching entries
 # from the named events only, then tidy up empties. Scoping by event is what
 # keeps `notify off` from unhooking sync, and vice versa.
 settings_detach_hooks() {
-    local marker="$1" event tmpfile
+    local marker="$1" event
     shift
     [ -f "$CLAUDE_SETTINGS" ] || return 0
+    if settings_blank; then return 0; fi
     for event in "$@"; do
-        tmpfile=$(mktemp)
-        jq --arg ev "$event" --arg m "$marker" "$JQ_UNHOOK"'
+        # shellcheck disable=SC2016  # a jq program, not shell
+        settings_rewrite --arg ev "$event" --arg m "$marker" "$JQ_UNHOOK"'
             if ((.hooks | type) == "object") and ((.hooks[$ev] | type) == "array") then
                 .hooks[$ev] |= unhook((.command? // "") | contains($m))
                 | (if .hooks[$ev] == [] then del(.hooks[$ev]) else . end)
                 | (if .hooks == {} then del(.hooks) else . end)
             else . end
-        ' "$CLAUDE_SETTINGS" > "$tmpfile"
-        replace_file "$tmpfile" "$CLAUDE_SETTINGS"
+        '
     done
 }
 
@@ -3250,14 +3297,13 @@ notify_cleanup_legacy() {
     [ -f "$NOTIFY_STATE_FILE" ] || return 0
     if [ -f "$CLAUDE_SETTINGS" ] \
         && [ "$(jq -r '.preferredNotifChannel // empty' "$CLAUDE_SETTINGS")" = "notifications_disabled" ]; then
-        local prev tmpfile
+        local prev
         prev=$(sed -n 's/^PREV_CHANNEL=//p' "$NOTIFY_STATE_FILE" 2>/dev/null || true)
-        tmpfile=$(mktemp)
-        jq --arg prev "${prev:-__ABSENT__}" '
+        # shellcheck disable=SC2016  # a jq program, not shell
+        settings_rewrite --arg prev "${prev:-__ABSENT__}" '
             if $prev == "__ABSENT__" then del(.preferredNotifChannel)
             else .preferredNotifChannel = $prev end
-        ' "$CLAUDE_SETTINGS" > "$tmpfile"
-        replace_file "$tmpfile" "$CLAUDE_SETTINGS"
+        '
     fi
     rm -f "$NOTIFY_STATE_FILE"
 }
@@ -3313,6 +3359,7 @@ notify_on() {
 }
 
 notify_off() {
+    settings_readable
     if [ -f "$CLAUDE_SETTINGS" ] \
         && { grep -qF "$CCS_HOOK_MARKER" "$CLAUDE_SETTINGS" 2>/dev/null || [ -f "$NOTIFY_STATE_FILE" ]; }; then
         require_jq
@@ -3482,6 +3529,16 @@ pack_require_name() {
     esac
 }
 
+# What `pack on` replaced is written down nowhere else than in the state file.
+# Read as empty when it cannot be read, the next write forgets it, and `off`
+# finds nothing to give back. In the main shell: a die in $(…) ends only that.
+pack_check() {
+    settings_readable
+    [ -e "$PACKS_STATE_FILE" ] || return 0
+    jq -e -s 'all(type == "object")' "$PACKS_STATE_FILE" >/dev/null 2>&1 || \
+        die "cannot read $PACKS_STATE_FILE, or it is not a JSON object — nothing was changed. It holds the values that 'ccs pack off' gives back"
+}
+
 # The current settings, or {} when there are none yet
 pack_settings() {
     if [ -f "$CLAUDE_SETTINGS" ] && ! settings_blank; then
@@ -3492,7 +3549,7 @@ pack_settings() {
 }
 
 pack_state() {
-    if [ -f "$PACKS_STATE_FILE" ]; then cat "$PACKS_STATE_FILE"; else printf '{}'; fi
+    if grep -q '[^[:space:]]' "$PACKS_STATE_FILE" 2>/dev/null; then cat "$PACKS_STATE_FILE"; else printf '{}'; fi
 }
 
 pack_is_on() {
@@ -3540,21 +3597,17 @@ pack_summary() {
     fi
 }
 
-pack_write_settings() {
-    local tmpfile
-    tmpfile=$(mktemp)
-    jq "$@" "$CLAUDE_SETTINGS" > "$tmpfile"
-    replace_file "$tmpfile" "$CLAUDE_SETTINGS"
-}
-
 pack_write_state() {
     local tmpfile
-    tmpfile=$(mktemp)
-    pack_state | jq "$@" > "$tmpfile"
+    tmpfile=$(mktemp) || die "could not create a temporary file — nothing was changed"
+    if ! pack_state | jq "$@" > "$tmpfile" || [ ! -s "$tmpfile" ]; then
+        rm -f "$tmpfile"
+        die "could not update $PACKS_STATE_FILE — it was left as it was"
+    fi
     if [ "$(jq 'length' "$tmpfile")" = "0" ]; then
         rm -f "$tmpfile" "$PACKS_STATE_FILE"
     else
-        mv "$tmpfile" "$PACKS_STATE_FILE"
+        replace_file "$tmpfile" "$PACKS_STATE_FILE"
     fi
 }
 
@@ -3585,7 +3638,7 @@ pack_on_one() {
         ' "$CLAUDE_SETTINGS")" '.[$n] = $e'
     fi
     # shellcheck disable=SC2016  # a jq program, not shell
-    pack_write_settings --argjson pk "$pk" '
+    settings_rewrite --argjson pk "$pk" '
         reduce ($pk.set // [])[] as [$p, $v] (.; setpath($p; $v))
         | reduce ($pk.add // [])[] as [$p, $items] (.;
             (getpath($p) // []) as $cur
@@ -3639,7 +3692,7 @@ pack_off_one() {
         settings_prepare
         if pack_is_on "$name"; then
             # shellcheck disable=SC2016  # a jq program, not shell
-            pack_write_settings --argjson e "$(pack_state | jq --arg n "$name" '.[$n]')" '
+            settings_rewrite --argjson e "$(pack_state | jq --arg n "$name" '.[$n]')" '
                 def prune($p; $keep):
                     if ($p | length) <= $keep then .
                     elif getpath($p) == {} or getpath($p) == [] then delpaths([$p]) | prune($p[:-1]; $keep)
@@ -3703,6 +3756,7 @@ pack_on() {
     local n
     pack_validate "$@"
     require_jq
+    pack_check
     settings_prepare
     for n in $(pack_expand forward "$@"); do
         pack_on_one "$n"
@@ -3715,6 +3769,7 @@ pack_off() {
     local n
     pack_validate "$@"
     require_jq
+    pack_check
     for n in $(pack_expand reverse "$@"); do
         pack_off_one "$n"
     done
@@ -3723,6 +3778,7 @@ pack_off() {
 pack_list() {
     local n state ok total about
     require_jq
+    pack_check
     if [ -f "$CLAUDE_SETTINGS" ] && ! jq empty "$CLAUDE_SETTINGS" 2>/dev/null; then
         die "$CLAUDE_SETTINGS is not valid JSON — Claude Code ignores ALL of it until fixed"
     fi
@@ -3747,6 +3803,7 @@ pack_status() {
     local name="$1" state ok total mark what
     pack_require_name "$name"
     require_jq
+    pack_check
     if [ -f "$CLAUDE_SETTINGS" ] && ! jq empty "$CLAUDE_SETTINGS" 2>/dev/null; then
         die "$CLAUDE_SETTINGS is not valid JSON — Claude Code ignores ALL of it until fixed"
     fi
@@ -4146,7 +4203,7 @@ config_set() {
             if (in_s && !done) { print k "=" v; done = 1 }
             if (!seen) { printf "\n[%s]\n%s=%s\n", sec, k, v }
         }
-    ' "$CONFIG_FILE" > "$tmp"
+    ' "$CONFIG_FILE" > "$tmp" || { rm -f "$tmp"; die "could not rewrite $CONFIG_FILE — $key was not changed"; }
     replace_file "$tmp" "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
     # Keep the already-parsed view consistent for the rest of this run
@@ -6083,6 +6140,7 @@ sync_hooks_on() {
 }
 
 sync_hooks_off() {
+    settings_readable
     if [ -f "$CLAUDE_SETTINGS" ] && grep -qF "$CCS_HOOK_MARKER" "$CLAUDE_SETTINGS" 2>/dev/null; then
         require_jq
         settings_detach_hooks "$CCS_HOOK_MARKER" SessionStart SessionEnd
@@ -6415,6 +6473,11 @@ cmd_completion() {
 
 main() {
     require_config
+    # Before the command: many read the config where a failure is no error
+    case "${1:-}" in
+        help|-h|--help|version|-v|--version|completion|doctor|purge) ;;
+        *) config_readable ;;
+    esac
 
     # --caffeine / --no-caffeine are consumed here, before the generic -*
     # passthrough below, so they never reach claude. They must lead the command
