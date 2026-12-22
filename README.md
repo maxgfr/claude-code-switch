@@ -881,7 +881,9 @@ and to erase it delete that remote and `ccs sync init` a new one.
 
 **Update ccs on every machine that shares the remote.** With 1.17.1 or older, and
 after a downgrade to one, a pull deletes the ignored files from `~/.claude`, since the remote does not
-have them: they are then only in the snapshot that the pull took first.
+have them: they are then only in the snapshot that the pull took first. A machine on 1.17.2 reads what
+newer versions push, and they read what it pushes, but until you update it, it still publishes the deletion of a file
+that it cannot read, and brings back a linked skill that another machine deleted.
 
 A **secret scan** runs before every push and refuses to publish anything shaped like a credential
 (`sk-ant-…` and other `sk-…` keys, GitHub, GitLab, HuggingFace, Slack, npm, Google and AWS tokens, private key blocks, an `apiKey`
@@ -901,11 +903,24 @@ have. Pushing uses your existing git credentials (SSH key or the `gh` credential
 
 ### Restoring, and what a pull can cost you
 
-A pull **mirrors** the remote: a file deleted there is deleted here. `--additive` (or
-`prune=false`) only ever adds. Either way `~/.claude` is snapshotted into
+A pull **mirrors** the remote: a file deleted there is deleted here, and an edit made here since the
+last push is replaced. With `--additive` (or `prune=false`) a pull **deletes nothing and overwrites
+no edit**: it adds the files that are missing here and updates those you did not change since the last
+sync. What it leaves although the remote has another version, it names; the next push merges your
+version into the remote's, or replaces it where both changed the same lines.
+`sync import --additive` has no earlier sync to compare with, so every file that is here stays.
+
+Either way `~/.claude` is snapshotted into
 `~/.claude-provider/sync-backup/<timestamp>/` before a single byte is written, and
-`ccs sync pull --dry-run` shows the change first. If a restore is killed halfway, the next sync
-completes it before anything else. A rule you added to a `.gitignore` and did not push yet is kept,
+`--dry-run` shows the change first and writes nothing. If a restore is killed halfway, the next sync
+completes it before anything else; a preview says so and stops.
+
+**A file that ccs cannot read, copy or write stops the sync**, with its name and a non-zero exit code:
+nothing is pushed or restored, and `~/.claude` stays or is put back as it was. The same goes for a
+`settings.json` that is not valid JSON, here or in the backup. A file that a `.gitignore` excludes
+stops nothing.
+
+A rule you added to a `.gitignore` and did not push yet is kept,
 added to the remote's version: without it the files it keeps here would go out with the next push.
 
 Two machines can push in turn: a push folds the other one's changes in and never undoes them. When
@@ -922,12 +937,13 @@ ccs sync auto on      # sync at the start of every `ccs` launch
 ccs sync hooks on     # sync on Claude Code session start / end
 ```
 
-Both sync **both ways**: what you changed here is pushed, what another machine pushed is restored,
-so an edit made between two sessions is never lost. On a machine that has never synced they do
-nothing until you have run `ccs sync pull` (or `push`) once — the same after a new `ccs sync init` —
-and only one sync runs at a time. No pull writes through a link (`CLAUDE.md` in your dotfiles, a
+Both wait for a first sync by hand, on an empty remote too: run `ccs sync push` or `ccs sync pull`
+once (the same after a new `ccs sync init`). After that they sync **both ways**: what you changed here is pushed, what another machine pushed is restored,
+so an edit made between two sessions is never lost. Only one sync runs at a time. No pull writes through a link (`CLAUDE.md` in your dotfiles, a
 linked skill), and only `ccs sync pull` merges the ccs config. When another machine changes one of
-these, the automatic sync leaves its version on the remote until you edit yours.
+these, the automatic sync leaves its version on the remote until you edit yours. When another machine
+deletes a linked skill, your link stays and no push publishes it again, until you edit the skill;
+`ccs sync push` names it.
 
 `auto on` gets a five-second budget and can never stop Claude Code from starting: an unreachable
 remote, a conflicting history or a detected secret produces a warning and the launch continues.
@@ -950,7 +966,8 @@ include_ccs=true
 
 Every `api_key=` — commented out or not — is blanked before the file leaves the machine, and the `[_sync]` section itself is
 stripped so nobody importing your config ends up pointing at your remote. On the way back in, a key
-is only ever written when the local one is empty — **a pull can never cost you an API key**.
+is only ever written when the local one is empty — **a pull can never cost you an API key**. An
+additive pull also keeps every value you changed since the last sync.
 
 > **Note:** `ccs sync` is the second exception to the zero-interference principle: `pull` and
 > `import` write into `~/.claude`. Both are explicit commands, both snapshot first, and nothing

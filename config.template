@@ -50,7 +50,8 @@ relaunch=off
 #   include_ccs  true also backs up this file, with every api_key= blanked out
 #   auto_launch  true syncs on every `ccs` launch (never blocks the launch)
 #   auto_hooks   managed by `ccs sync hooks on|off` — do not set by hand
-#   prune        true mirrors the remote on pull, false only ever adds
+#   prune        true mirrors the remote on pull, false deletes nothing and keeps
+#                what was edited here since the last sync
 [_sync]
 remote=
 kind=repo

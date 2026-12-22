@@ -392,21 +392,18 @@ read_active() {
 
 # --- Validation ---
 
-require_config() {
-    mkdir -p "$CONFIG_DIR"
-    chmod 700 "$CONFIG_DIR"
-    if [ ! -f "$CONFIG_FILE" ]; then
-        # Try to find config.template: script dir, Homebrew pkgshare, or inline
-        local template=""
-        if [ -f "${SCRIPT_DIR}/config.template" ]; then
-            template="${SCRIPT_DIR}/config.template"
-        elif [ -f "$(brew --prefix 2>/dev/null)/share/claude-code-switch/config.template" ]; then
-            template="$(brew --prefix)/share/claude-code-switch/config.template"
-        fi
-        if [ -n "$template" ]; then
-            cp "$template" "$CONFIG_FILE"
-        else
-            cat > "$CONFIG_FILE" <<'TMPL'
+# The config a new install starts from: script dir, Homebrew pkgshare, or inline
+default_config() {
+    local template=""
+    if [ -f "${SCRIPT_DIR}/config.template" ]; then
+        template="${SCRIPT_DIR}/config.template"
+    elif [ -f "$(brew --prefix 2>/dev/null)/share/claude-code-switch/config.template" ]; then
+        template="$(brew --prefix)/share/claude-code-switch/config.template"
+    fi
+    if [ -n "$template" ]; then
+        cat "$template"
+    else
+        cat <<'TMPL'
 [_defaults]
 provider=claude
 model=
@@ -474,7 +471,14 @@ base_url=
 api_key=
 model=
 TMPL
-        fi
+    fi
+}
+
+require_config() {
+    mkdir -p "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        default_config > "$CONFIG_FILE"
         chmod 600 "$CONFIG_FILE"
         # stderr: this runs before every command, launches and `ccs env` included
         note "Created config at $CONFIG_FILE"
@@ -2471,9 +2475,12 @@ ${C_BOLD}CONFIG SYNC${C_RESET}
 
     Needs git. 'gh' only for --gist-new / --repo-new. Manual by default;
     'ccs sync auto on' syncs on every launch, 'ccs sync hooks on' on every
-    Claude Code session. A pull mirrors the remote (--additive only ever adds)
-    and always snapshots ~/.claude first into
+    Claude Code session. A pull mirrors the remote and always snapshots
+    ~/.claude first into
         ${SYNC_BACKUP_DIR}
+    With --additive it deletes nothing and keeps what you edited since the last
+    sync. --dry-run writes nothing. A file that cannot be read or copied stops
+    a push or a pull before it changes anything.
 
     The automatic syncs work both ways: a local change is pushed, another
     machine's is brought in, and neither undoes the other. On a machine that
@@ -4250,21 +4257,29 @@ sync_existing_paths() {
     printf '%s' "$out"
 }
 
+# A copy has the mode of the original, and a folder without write permission
+# could not be emptied again: every sync after that one failed
+sync_open() {
+    find "$1" -type d ! -perm -700 -exec chmod u+rwx {} \; 2>/dev/null || true
+}
+
 # Copy allow-listed paths between two roots. `tar -h` dereferences symlinks —
 # ~/.claude/skills is routinely a directory of links into another checkout, and
 # copying the links themselves would land a broken config on the other machine.
+# Returns 1 with SYNC_UNCOPIED listing what the copy lacks: a file missing from
+# a backup reads as a deletion, and one missing from a snapshot is nowhere.
 sync_copy_tree() {
-    local src="$1" dst="$2" err
+    local src="$1" dst="$2" err f
     shift 2
+    SYNC_UNCOPIED=""
     [ $# -gt 0 ] || return 0
-    mkdir -p "$dst"
-    err=$(mktemp)
-    ( cd "$src" && tar -chf - "$@" 2>"$err" ) | ( cd "$dst" && tar -xf - )
-    if [ -s "$err" ]; then
-        warn "some files could not be read (broken symlink?):"
-        sed 's/^/    /' "$err" >&2
+    if ! mkdir -p "$dst" || ! err=$(mktemp); then
+        SYNC_UNCOPIED=$(printf '%s\n' "$@")
+        return 1
     fi
-    rm -f "$err"
+    { ( cd "$src" && tar -chf - "$@" 2>"$err" ) || printf 'failed\n' >> "$err"; } \
+        | ( cd "$dst" && tar -xf - 2>>"$err" ) || printf 'failed\n' >> "$err"
+    sync_open "$dst"
     # A skill directory that is itself a git checkout — or a symlink into one,
     # which is the routine case for `skills/` — arrives here with its `.git`
     # intact, because `tar -ch` dereferences the link and copies everything.
@@ -4275,7 +4290,126 @@ sync_copy_tree() {
     # repository's own metadata is dropped, and so are installed dependencies.
     # `-mindepth 2` is what keeps ccs's own working copy at "$dst/.git".
     find "$dst" -mindepth 2 \( -name .git -o -name node_modules \) -prune -exec rm -rf {} + 2>/dev/null || true
-    return 0
+    # Looked at only when tar complains, a broken link being the usual reason
+    if [ -s "$err" ]; then
+        SYNC_UNCOPIED=$(sync_uncopied "$src" "$dst" "$@") || SYNC_UNCOPIED=$(printf '%s\n' "$@")
+        # The tar of macOS also leaves out files that come after one it cannot read
+        if [ -n "$SYNC_UNCOPIED" ]; then
+            while IFS= read -r f; do
+                [ -f "${src}/${f}" ] && [ -r "${src}/${f}" ] || continue
+                { mkdir -p "$(dirname "${dst}/${f}")" && cp -p "${src}/${f}" "${dst}/${f}"; } 2>/dev/null || true
+            done <<EOF
+$SYNC_UNCOPIED
+EOF
+            SYNC_UNCOPIED=$(sync_uncopied "$src" "$dst" "$@") || SYNC_UNCOPIED=$(printf '%s\n' "$@")
+        fi
+    fi
+    rm -f "$err"
+    [ -z "$SYNC_UNCOPIED" ]
+}
+
+sync_is_closed() { [ -d "$1" ] && { [ ! -r "$1" ] || [ ! -x "$1" ]; }; }
+
+# sync_closed_in <root> <folder> — the folders in it that cannot be read. The
+# find of macOS prints an error for one, and not its name.
+sync_closed_in() {
+    local e
+    for e in "${1}/${2}"/* "${1}/${2}"/.[!.]* "${1}/${2}"/..?*; do
+        case "$e" in */.git|*/node_modules|*"
+"*) continue ;; esac
+        if sync_is_closed "$e"; then printf '%s\n' "${e#"${1}/"}"; fi
+    done
+}
+
+# sync_uncopied <from> <copy> <paths...> — what should be in the copy and is not:
+# it cannot be read, was not written, or not to the end. A broken link has no
+# content to copy (see sync_dead_links), nor has a socket.
+sync_uncopied() {
+    local src="$1" copy="$2" lists f
+    shift 2
+    lists=$(mktemp -d) || return 1
+    ( cd "$src" && find -L "$@" \( -name .git -o -name node_modules \) -prune -o -print 2>/dev/null || true ) > "${lists}/all"
+    for f in "$@"; do
+        if sync_is_closed "${src}/${f}"; then printf '%s\n' "$f"; fi
+    done
+    while IFS= read -r f; do
+        if [ -d "${src}/${f}" ]; then
+            sync_closed_in "$src" "$f"
+        elif [ -f "${src}/${f}" ]; then
+            if [ -r "${src}/${f}" ] && [ -f "${copy}/${f}" ]; then
+                printf '%s\n' "$f" >&3
+            else
+                printf '%s\n' "$f"
+            fi
+        fi
+    done < "${lists}/all" 3> "${lists}/both"
+    if [ -s "${lists}/both" ]; then
+        tr '\n' '\0' < "${lists}/both" | ( cd "$src" && xargs -0 cksum 2>/dev/null ) | LC_ALL=C sort > "${lists}/from" || true
+        tr '\n' '\0' < "${lists}/both" | ( cd "$copy" && xargs -0 cksum 2>/dev/null ) | LC_ALL=C sort > "${lists}/to" || true
+        LC_ALL=C comm -12 "${lists}/from" "${lists}/to" | sed 's/^[0-9]* [0-9]* //' > "${lists}/good"
+        LC_ALL=C awk 'FILENAME == ARGV[1] { good[$0]; next } !($0 in good)' "${lists}/good" "${lists}/both"
+    fi
+    rm -rf "$lists"
+}
+
+# sync_unread <copy> — what of $SYNC_UNCOPIED matters. Not what git ignores, nor
+# Claude Code's own folders: those are neither published nor taken away. An empty
+# file stands for each while git is asked. Returns 1 when git cannot tell.
+sync_unread() {
+    local copy="$1" p made="" ignored="" rc=0
+    [ -n "$SYNC_UNCOPIED" ] || return 0
+    while IFS= read -r p; do
+        if [ -d "${CLAUDE_DIR}/${p}" ]; then
+            [ -z "$(ls -A "${copy}/${p}" 2>/dev/null)" ] || continue
+            mkdir -p "${copy}/${p}" && : > "${copy}/${p}/ccs" || rc=1
+            made=$(printf '%s\n%s/ccs' "$made" "$p")
+        elif [ ! -e "${copy}/${p}" ]; then
+            mkdir -p "$(dirname "${copy}/${p}")" && : > "${copy}/${p}" || rc=1
+            made=$(printf '%s\n%s' "$made" "$p")
+        fi
+    done <<EOF
+$SYNC_UNCOPIED
+EOF
+    [ "$rc" -ne 0 ] || ignored=$(SYNC_BEHIND_LINKS=1; sync_ignored "$copy") || rc=1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        rm -f "${copy}/${p}"
+        case "$p" in */ccs) rmdir "$(dirname "${copy}/${p}")" 2>/dev/null || true ;; esac
+    done <<EOF
+$made
+EOF
+    [ "$rc" -eq 0 ] || return 1
+    ignored=$(printf '%s\n%s' "$ignored" "$(printf '%s\n' "$SYNC_SKIP" | tr ' ' '\n')")
+    printf '%s\n' "$SYNC_UNCOPIED" | CCS_IGNORED="$ignored" awk '
+        BEGIN { n = split(ENVIRON["CCS_IGNORED"], top, "\n") }
+        { for (i = 1; i <= n; i++) if (top[i] != "" && index($0 "/", top[i] "/") == 1) next
+          print }'
+}
+
+# Broken links below the allow-listed paths, and those paths themselves. The
+# link is still here, so this is no deletion: a disk that is not mounted, a
+# checkout that moved. The remote keeps the version it has.
+sync_dead_links() {
+    local p e
+    for p in $SYNC_PATHS; do
+        if [ -L "${CLAUDE_DIR}/${p}" ] && [ ! -e "${CLAUDE_DIR}/${p}" ]; then
+            printf '%s\n' "$p"
+        elif [ -d "${CLAUDE_DIR}/${p}" ]; then
+            ( cd "$CLAUDE_DIR" && find -L "$p" \( -name .git -o -name node_modules \) -prune -o -type l -print 2>/dev/null || true ) \
+                | while IFS= read -r e; do
+                    case "$e" in skills/synced/*|skills/.trash/*) continue ;; esac
+                    [ -e "${CLAUDE_DIR}/${e}" ] || printf '%s\n' "$e"
+                done
+        fi
+    done
+}
+
+# A folder that cannot be entered hides what is in it: that is not "nothing here"
+sync_closed() {
+    local p
+    for p in . $(printf '%s\n' "$SYNC_PATHS" | tr ' ' '\n' | sed -n 's|/[^/]*$||p' | sort -u); do
+        if [ -d "${CLAUDE_DIR}/${p}" ] && [ ! -x "${CLAUDE_DIR}/${p}" ]; then printf '%s\n' "$p"; fi
+    done
 }
 
 # Everything but .git — ccs owns this working copy entirely, and wiping it makes
@@ -4285,7 +4419,6 @@ sync_copy_tree() {
 sync_wipe_worktree() {
     [ -d "$SYNC_DIR" ] || return 0
     find "$SYNC_DIR" -mindepth 1 -maxdepth 1 -not -name '.git' -exec rm -rf {} +
-    return 0
 }
 
 # Drop from a list the entries that lie below another one
@@ -4437,7 +4570,7 @@ sync_ignored_in_checkouts() {
         [ ! -d "${CLAUDE_DIR}/${p}" ] || sync_checkouts "$p" ""
     done | LC_ALL=C sort -u | while IFS= read -r p; do
         # A restore holds the link itself: what is behind it is not to be moved
-        [ "$copy" = "$SYNC_DIR" ] || [ ! -L "${CLAUDE_DIR}/${p}" ] || continue
+        [ "$copy" = "$SYNC_DIR" ] || [ -n "${SYNC_BEHIND_LINKS:-}" ] || [ ! -L "${CLAUDE_DIR}/${p}" ] || continue
         real=$(cd "${CLAUDE_DIR}/${p}" && pwd -P) || exit 1
         rc=0
         sync_in_checkout "$real" || rc=$?
@@ -4484,24 +4617,24 @@ sync_rewrite_home() {
     home=$(printf '%s' "$HOME")
     pat=$(sed_escape_pattern "$home")
     rep=$(sed_escape_replacement "$home")
+    # In the C locale: one Latin-1 letter made sed refuse the file, on macOS
     find "$root" -type f -not -path '*/.git/*' -print | while IFS= read -r f; do
-        if ! grep -FIq -e "$home" -e "$SYNC_HOME_TOKEN" -e "$SYNC_ESC_TOKEN" "$f" 2>/dev/null; then
+        if ! LC_ALL=C grep -FIq -e "$home" -e "$SYNC_HOME_TOKEN" -e "$SYNC_ESC_TOKEN" "$f" 2>/dev/null; then
             continue
         fi
         tmp="${f}.ccs-rewrite"
         if [ "$dir" = "hide" ]; then
-            sed -e "s|${SYNC_ESC_TOKEN}|${SYNC_ESC_TOKEN}E|g" \
+            LC_ALL=C sed -e "s|${SYNC_ESC_TOKEN}|${SYNC_ESC_TOKEN}E|g" \
                 -e "s|${SYNC_HOME_TOKEN}|${SYNC_ESC_TOKEN}H|g" \
-                -e "s|${pat}|${SYNC_HOME_TOKEN}|g" "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; continue; }
+                -e "s|${pat}|${SYNC_HOME_TOKEN}|g" "$f" > "$tmp" 2>/dev/null || exit 1
         else
-            sed -e "s|${SYNC_HOME_TOKEN}|${rep}|g" \
+            LC_ALL=C sed -e "s|${SYNC_HOME_TOKEN}|${rep}|g" \
                 -e "s|${SYNC_ESC_TOKEN}H|${SYNC_HOME_TOKEN}|g" \
-                -e "s|${SYNC_ESC_TOKEN}E|${SYNC_ESC_TOKEN}|g" "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; continue; }
+                -e "s|${SYNC_ESC_TOKEN}E|${SYNC_ESC_TOKEN}|g" "$f" > "$tmp" 2>/dev/null || exit 1
         fi
-        cat "$tmp" > "$f"      # preserves the mode, unlike mv
+        cat "$tmp" > "$f" || exit 1      # preserves the mode, unlike mv
         rm -f "$tmp"
     done
-    return 0
 }
 
 # ccs's own hook entries point at scripts generated locally by `ccs notify on` /
@@ -4515,7 +4648,10 @@ sync_strip_ccs_hooks() {
         warn "jq not found — settings.json is backed up with its local ccs hook paths"
         return 0
     fi
-    tmp=$(mktemp)
+    if grep -q '[^[:space:]]' "$file" && ! jq empty "$file" 2>/dev/null; then
+        die "$CLAUDE_SETTINGS is not valid JSON — nothing was backed up. Claude Code ignores all of it, and so would your other machines"
+    fi
+    tmp=$(mktemp) || return 1
     if jq --arg m "$CCS_HOOK_MARKER" "$JQ_UNHOOK"'
         if (.hooks | type) == "object" then
             .hooks = (.hooks
@@ -4526,12 +4662,12 @@ sync_strip_ccs_hooks() {
             | (if .hooks == {} then del(.hooks) else . end)
         else . end
     ' "$file" > "$tmp" 2>/dev/null; then
-        cat "$tmp" > "$file"
+        cat "$tmp" > "$file" || { rm -f "$tmp"; return 1; }
     else
-        warn "could not filter ccs hooks out of settings.json — backing it up as is"
+        rm -f "$tmp"
+        return 1
     fi
     rm -f "$tmp"
-    return 0
 }
 
 sync_reattach_ccs_hooks() {
@@ -4594,14 +4730,13 @@ sync_unflatten_tree() {
               rm -f "$name"
               continue
           fi
-          # One bad entry must not truncate the restore: this loop is a
-          # pipeline subshell under set -e, where the first failure would
-          # otherwise abandon every entry after it.
-          mkdir -p "$(dirname "$dec")" 2>/dev/null || continue
-          mv "$name" "$dec" 2>/dev/null || continue
-      done
-      exit 0 )
-    return 0
+          # "a" and "a%2Fb" cannot both be there: a restore without one of them
+          # would delete it here, then from the remote
+          if ! mkdir -p "$(dirname "$dec")" 2>/dev/null || [ -d "$dec" ] || ! mv "$name" "$dec" 2>/dev/null; then
+              warn "could not write $dec"
+              exit 1
+          fi
+      done )
 }
 
 # Deliberately free of a timestamp: the manifest has to be byte-identical when
@@ -4764,6 +4899,21 @@ sync_keep_top_level() {
     done
 }
 
+# The version of the last commit, for what is here but has no content to copy
+sync_keep_version() {
+    local p
+    sync_has HEAD || return 0
+    printf '%s\n' "$1" | while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        [ "$SYNC_KIND" != "gist" ] || p=$(printf '%s' "$p" | sed 's/%/%25/g; s#/#%2F#g')
+        sync_git ls-tree -r -z --name-only HEAD | tr '\0' '\n' | CCS_P="$p" awk '
+            BEGIN { p = ENVIRON["CCS_P"] }
+            $0 == p || index($0, p "/") == 1 || index($0, p "%2F") == 1' | while IFS= read -r p; do
+                sync_git checkout --quiet HEAD -- ":(literal)$p" 2>/dev/null || exit 1
+            done || exit 1
+    done
+}
+
 # Every list here has one path per line, so a name that holds a newline cannot be
 # restored, nor be told from an ignored one: it is not published
 sync_drop_multiline() {
@@ -4783,16 +4933,27 @@ sync_drop_multiline() {
 # SYNC_IGNORED then lists what was left out because git ignores it, SYNC_KEPT
 # those of it that the remote keeps.
 sync_stage() {
-    local paths p
+    local paths p unread
+    unread=$(sync_closed)
+    [ -z "$unread" ] || die "cannot enter these folders of $CLAUDE_DIR, so nothing was backed up:
+$(sync_print_list "$unread")"
+    SYNC_DEAD=$(sync_dead_links)
     paths=$(sync_existing_paths "$CLAUDE_DIR")
     [ -n "$paths" ] || return 1
-    sync_wipe_worktree
+    sync_wipe_worktree || die "cannot write to $SYNC_DIR — nothing was backed up"
+    # What the copy lacks would be published as deleted: sync_unread looks at it
     # shellcheck disable=SC2086  # deliberate: $paths is a whitespace-separated list
-    sync_copy_tree "$CLAUDE_DIR" "$SYNC_DIR" $paths
+    sync_copy_tree "$CLAUDE_DIR" "$SYNC_DIR" $paths || true
     for p in $SYNC_SKIP; do
         rm -rf "${SYNC_DIR:?}/${p}"
     done
     sync_drop_multiline
+    unread=$(sync_unread "$SYNC_DIR") \
+        || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was backed up"
+    [ -z "$unread" ] || die "could not read or copy these files of $CLAUDE_DIR, so nothing was backed up:
+$(sync_print_list "$unread")
+    Left out, they would be deleted from the remote. Check their permissions, or
+    exclude them with a .gitignore."
     SYNC_IGNORED=$(sync_ignored "$SYNC_DIR") \
         || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was backed up"
     SYNC_IGNORED=$(printf '%s\n' "$SYNC_IGNORED" | sed '/^$/d' | sync_topmost)
@@ -4804,28 +4965,32 @@ sync_stage() {
 $SYNC_IGNORED
 EOF
     # Whatever is left is what gets committed: the secret scan reads this tree
-    sync_strip_ccs_hooks "${SYNC_DIR}/settings.json"
+    sync_strip_ccs_hooks "${SYNC_DIR}/settings.json" \
+        || die "could not take the ccs hooks out of the copy of settings.json — nothing was backed up"
     if [ "${SYNC_INCLUDE_CCS:-}" = "true" ]; then
-        mkdir -p "${SYNC_DIR}/ccs"
         # Drop [_sync] (machine-specific, and importing it would point someone
         # else's ccs at your remote) and blank every api_key= on the way out,
         # one commented out included: an old key is still a key. What follows a
         # header goes too: ccs 1.17.2 and older take `[zai] # work` for no
         # header when they pull, and give its keys to the section above.
-        awk '
+        { mkdir -p "${SYNC_DIR}/ccs" && [ -r "$CONFIG_FILE" ] && awk '
             /^[ \t]*\[/ { in_sync = ($0 ~ /^[ \t]*\[_sync\]/) }
             !in_sync { print }
+            END { print "end" }
         ' "$CONFIG_FILE" \
             | sed -e 's/^\([[:space:]#]*api_key[[:space:]]*=\).*/\1/' \
-                -e 's/^\([[:space:]]*\[[^]]*\]\).*/\1/' \
-            > "${SYNC_DIR}/ccs/config"
+                -e 's/^\([[:space:]]*\[[^]]*\]\).*/\1/' > "${SYNC_DIR}/ccs/all" \
+            && [ "$(tail -n 1 "${SYNC_DIR}/ccs/all")" = "end" ] \
+            && sed '$d' "${SYNC_DIR}/ccs/all" > "${SYNC_DIR}/ccs/config" \
+            && rm -f "${SYNC_DIR}/ccs/all"; } || die "could not copy $CONFIG_FILE — nothing was backed up"
     fi
-    sync_write_manifest
-    sync_rewrite_home "$SYNC_DIR" hide
+    { sync_write_manifest && sync_rewrite_home "$SYNC_DIR" hide; } \
+        || die "could not write to $SYNC_DIR — nothing was backed up"
     if [ "$SYNC_KIND" = "gist" ]; then
         sync_flatten_tree "$SYNC_DIR"
     fi
     sync_keep_top_level
+    sync_keep_version "$SYNC_DEAD" || die "could not read the last backup in $SYNC_DIR — nothing was backed up"
     return 0
 }
 
@@ -4957,6 +5122,10 @@ sync_record_ignored() {
 }
 
 sync_report_ignored() {
+    if [ -n "$SYNC_DEAD" ]; then
+        warn "broken links, so there is nothing to back up — the remote keeps the version it has, if any:"
+        sync_print_list "$SYNC_DEAD" >&2
+    fi
     if [ -n "$SYNC_IGNORED" ]; then
         note "Not backed up, because a .gitignore excludes it — it stays on this machine:"
         sync_print_list "$SYNC_IGNORED" >&2
@@ -5017,6 +5186,7 @@ sync_ensure_worktree() {
         sync_git remote set-url origin "$SYNC_REMOTE" 2>/dev/null \
             || sync_git remote add origin "$SYNC_REMOTE"
         sync_git_identity
+        sync_open "$SYNC_DIR"
     fi
     return 0
 }
@@ -5079,14 +5249,13 @@ sync_rewind() {
         sync_git fetch --quiet origin 2>/dev/null || true
         base=$(sync_published "$tip")
     fi
-    sync_git reset --hard --quiet "$tip"
+    sync_git reset --hard --quiet "$tip" || return 1
     if [ -n "$base" ]; then
-        [ "$base" = "$tip" ] || sync_git reset --soft "$base"
+        [ "$base" = "$tip" ] || sync_git reset --soft "$base" || return 1
         sync_mark pushed "$base"
     else
-        sync_git update-ref -d HEAD
+        sync_git update-ref -d HEAD || return 1
     fi
-    return 0
 }
 
 # Before a pull: the commits that sync_rewind took back are edits made here
@@ -5097,11 +5266,11 @@ sync_unwind() {
     return 0
 }
 
-# True when the remote holds a backup and this machine never pushed nor pulled:
-# its ~/.claude is then a new install, not a newer version of that backup.
+# True when this machine never pushed nor pulled. When the remote holds a backup,
+# its ~/.claude is a new install, not a newer version of it; when it holds none,
+# nobody asked yet for this one to leave the machine.
 sync_never_synced() {
-    [ ! -f "$SYNC_STATE_FILE" ] \
-        && sync_git rev-parse --verify -q HEAD >/dev/null 2>&1
+    [ ! -f "$SYNC_STATE_FILE" ]
 }
 
 # When a process started, which tells it from a later one with the same number.
@@ -5186,39 +5355,106 @@ sync_unlock() {
     rm -rf "$SYNC_LOCK_DIR"
 }
 
+# The temporary trees hold a copy of the config: gone however the run ends
+sync_clean() {
+    [ -z "${SYNC_TREE:-}" ] || rm -rf "$SYNC_TREE"
+    [ -z "${SYNC_PREVIEW_DIR:-}" ] || rm -rf "$SYNC_PREVIEW_DIR"
+}
+
+# A preview works on a copy of the working copy and of what ccs notes beside it.
+# On the real ones it finished an interrupted restore, over the files of today.
+sync_preview_only() {
+    local f
+    if sync_interrupted; then
+        die "a restore was interrupted, and the next push or pull finishes it first — a preview changes nothing, so it cannot. Run 'ccs sync pull' or 'ccs sync push'"
+    fi
+    SYNC_PREVIEW_DIR=$(mktemp -d) || die "could not create a temporary folder"
+    for f in "$SYNC_DIR" "$SYNC_STATE_FILE" "$SYNC_LEFT_OUT_FILE" "$SYNC_EXPOSED_FILE" "$SYNC_KEPT_FILE"; do
+        [ ! -e "$f" ] || cp -Rp "$f" "$SYNC_PREVIEW_DIR/" || die "could not copy $f for the preview"
+    done
+    SYNC_DIR="$SYNC_PREVIEW_DIR/$(basename "$SYNC_DIR")"
+    SYNC_STATE_FILE="$SYNC_PREVIEW_DIR/$(basename "$SYNC_STATE_FILE")"
+    SYNC_LEFT_OUT_FILE="$SYNC_PREVIEW_DIR/$(basename "$SYNC_LEFT_OUT_FILE")"
+    SYNC_EXPOSED_FILE="$SYNC_PREVIEW_DIR/$(basename "$SYNC_EXPOSED_FILE")"
+    SYNC_KEPT_FILE="$SYNC_PREVIEW_DIR/$(basename "$SYNC_KEPT_FILE")"
+}
+
+# True when ~/.claude may be half restored. "snapshot" in the marker only asks
+# the watchdog to wait: nothing had been touched yet.
+sync_interrupted() {
+    [ -f "$SYNC_CRITICAL_FILE" ] && [ "$(head -n 1 "$SYNC_CRITICAL_FILE" 2>/dev/null)" != "snapshot" ]
+}
+
+# End a restore before its first change to ~/.claude, with no trace of it: a
+# marker left here made the next sync "finish" it, over what was edited since.
+sync_stop() {
+    if ! sync_interrupted; then
+        rm -f "$SYNC_CRITICAL_FILE"
+        if [ -z "$(find "${SYNC_KEEP_DIR}/files" ! -type d 2>/dev/null | head -n 1)" ]; then rm -rf "$SYNC_KEEP_DIR"; fi
+    fi
+    sync_clean
+    die "$1"
+}
+
 sync_lock_or_die() {
     sync_lock 30 || die "another ccs sync is running (lock: $SYNC_LOCK_DIR) — try again when it is done"
-    trap 'sync_unlock' EXIT
+    trap 'sync_unlock; sync_clean' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 }
 
 # sync_restore <prune> — ~/.claude becomes what HEAD holds.
-# sync_apply removes an allow-listed path before extracting it, so an
-# interruption in here leaves part of the config missing. The marker names the
-# commit being restored and the snapshot taken before: the watchdog waits while
-# it exists, and the next sync finishes that restore instead of publishing the
-# gaps (see sync_recover).
+# Everything that can fail comes first: reading the backup, the snapshot, what
+# to spare. Then the marker, which names the commit being restored and the
+# snapshot: the watchdog waits while it exists, and the next sync finishes that
+# restore instead of publishing the gaps (see sync_recover).
 sync_restore() {
-    local prune="$1" tree
-    tree=$(mktemp -d)
-    sync_materialize "$SYNC_DIR" "$tree" "$SYNC_KIND"
-    sync_rewrite_home "$tree" show
-    sync_git rev-parse HEAD > "$SYNC_CRITICAL_FILE" 2>/dev/null || true
-    sync_backup_claude
-    printf '%s\n%s\n%s\n' "$SYNC_LAST_BACKUP" "$prune" "${SYNC_MERGE_CCS:-}" \
-        >> "$SYNC_CRITICAL_FILE" 2>/dev/null || true
-    sync_apply "$tree" "$prune"
+    local prune="$1" was
+    SYNC_TREE=$(mktemp -d) || die "could not create a temporary folder — nothing was restored"
+    if ! sync_materialize "$SYNC_DIR" "$SYNC_TREE" "$SYNC_KIND" || ! sync_rewrite_home "$SYNC_TREE" show; then
+        sync_stop "the backup could not be read whole — nothing was restored"
+    fi
+    sync_snapshot
+    # What ~/.claude was last in step with tells an edit from an old version
+    was="${SYNC_BASE:-}"
+    [ -n "$was" ] || was=$(sync_git rev-parse --verify -q refs/ccs/local 2>/dev/null) || was=""
+    SYNC_SPARED="" SYNC_MERGES=""
+    if [ "$prune" != "true" ]; then
+        sync_spare_edits "$SYNC_TREE" "$was" || sync_stop "could not compare $CLAUDE_DIR with the backup — nothing was restored"
+    fi
+    sync_check_settings "$SYNC_TREE"
+    SYNC_MARKER=$(sync_git rev-parse HEAD && printf '%s\n%s\n%s\n%s' "$SYNC_LAST_BACKUP" "$prune" "${SYNC_MERGE_CCS:-}" "$was")
+    sync_apply "$SYNC_TREE" "$prune"
     sync_reattach_ccs_hooks
     if [ -n "${SYNC_MERGE_CCS:-}" ] && [ "${SYNC_INCLUDE_CCS:-}" = "true" ]; then
-        sync_merge_ccs_config "$tree"
+        sync_merge_ccs_config "$SYNC_TREE" "" "$prune" "$was"
     fi
     sync_mark local
-    sync_remember_held
+    sync_mark_merges
+    sync_remember_leftovers "$was"
     sync_warn_unignored
     rm -f "$SYNC_CRITICAL_FILE" 2>/dev/null || true
-    rm -rf "$tree"
+    rm -rf "$SYNC_TREE"
+    SYNC_TREE=""
     return 0
+}
+
+# The snapshot, with the watchdog told to wait for it
+sync_snapshot() {
+    SYNC_RESUMED=""
+    if sync_interrupted; then
+        SYNC_RESUMED=1
+    else
+        printf 'snapshot\n' > "$SYNC_CRITICAL_FILE" || sync_stop "cannot write to $CONFIG_DIR — nothing was restored"
+    fi
+    sync_backup_claude
+}
+
+# Claude Code ignores all of a settings.json that is not valid JSON
+sync_check_settings() {
+    local file="${1}/settings.json"
+    [ -f "$file" ] && command -v jq >/dev/null 2>&1 && grep -q '[^[:space:]]' "$file" || return 0
+    jq empty "$file" 2>/dev/null || sync_stop "the settings.json of the backup is not valid JSON — nothing was restored. Fix it on the machine that pushed it, or in the gist or repo"
 }
 
 # Files that a rule kept here until this restore, which took the rule away: that
@@ -5240,55 +5476,280 @@ sync_warn_unignored() {
     sync_print_list "$list" >&2
 }
 
-# An automatic restore leaves linked paths and the ccs config as they are here,
-# so they can be older than HEAD. The next automatic push took that for an edit
-# and put the older version back over the other machine's. refs/ccs/held is the
-# tree of ~/.claude right after a restore: it tells an edit from a leftover.
-sync_remember_held() {
-    local tree
-    if sync_stage && sync_add && tree=$(sync_git write-tree 2>/dev/null); then
-        sync_mark held "$tree"
+# sync_tree_list <commit or tree> — "mode type id<tab>path", one per line
+sync_tree_list() {
+    [ -n "$1" ] && sync_has "$1" || return 0
+    sync_git ls-tree -r -z "$1" | tr '\0' '\n'
+}
+
+# sync_compare <output> <was> — ~/.claude, HEAD and what it was in step with.
+# Leaves the index as it stages ~/.claude, then puts the working copy back.
+# Writes "verdict<tab>entry of <was><tab>path" for each path that is not the
+# same here and in HEAD:
+#   new     not here            old     here as it was last synced: HEAD is newer
+#   edited  changed here only   both    changed here and there
+#   left    an older version kept here by an earlier restore, not touched since
+#   gone    not in HEAD, and as it was last synced or left: deleted elsewhere
+#   mine    not in HEAD, and new or edited here
+sync_compare() {
+    local out="$1" was="$2" lists here="" rc=0
+    lists=$(mktemp -d) || return 1
+    sync_leftovers_init
+    if sync_stage; then
+        { sync_add && here=$(sync_git write-tree); } || rc=1
+        SYNC_HERE="$here"
+        sync_git reset --hard --quiet HEAD || rc=1
     fi
-    sync_git reset --hard --quiet HEAD
+    { sync_tree_list "$here" > "${lists}/here" && sync_tree_list HEAD > "${lists}/head" \
+        && sync_tree_list "$was" > "${lists}/was" && sync_tree_list refs/ccs/leftovers > "${lists}/left"; } || rc=1
+    [ "$rc" -ne 0 ] || LC_ALL=C awk -v dir="${lists}/" '
+        { i = index($0, "\t"); e = substr($0, 1, i - 1); p = substr($0, i + 1) }
+        FILENAME == dir "here" { here[p] = e; next }
+        FILENAME == dir "head" { head[p] = e; next }
+        FILENAME == dir "was"  { was[p] = e; next }
+        { left[p] = e }
+        function say(v) { print v "\t" (p in was ? was[p] : "-") "\t" p }
+        END {
+            for (p in head) {
+                if (!(p in here)) say("new")
+                else if (here[p] == head[p]) continue
+                else if (p in was && here[p] == was[p]) say("old")
+                else if (p in left && here[p] == left[p]) say("left")
+                else if (p in was && head[p] == was[p]) say("edited")
+                else say("both")
+            }
+            for (p in here) if (!(p in head)) {
+                if ((p in was && here[p] == was[p]) || (p in left && here[p] == left[p])) say("gone")
+                else say("mine")
+            }
+        }' "${lists}/here" "${lists}/head" "${lists}/was" "${lists}/left" > "$out" || rc=1
+    rm -rf "$lists"
+    return "$rc"
+}
+
+# sync_spare_edits <tree> <was> — an additive restore adds what is missing here
+# and updates what was not edited since the last sync. Everything else leaves
+# <tree>. SYNC_SPARED lists what stays although the remote has another version,
+# SYNC_MERGES those of them that a push can merge.
+sync_spare_edits() {
+    local tree="$1" was="$2" list tab v e p f again=""
+    list=$(mktemp) || return 1
+    sync_compare "$list" "$was" || { rm -f "$list"; return 1; }
+    # Written by a restore that was cut: perhaps half a file, not an edit
+    if sync_interrupted; then again=$(cat "${SYNC_KEEP_DIR}/write" 2>/dev/null) || again=""; fi
+    # Same on both sides: nothing to write
+    : > "${list}.write"
+    tab=$(printf '\t')
+    while IFS="$tab" read -r v e p; do
+        f="$p"
+        [ "$SYNC_KIND" != "gist" ] || f=$(printf '%s' "$p" | sed 's/%2F/\//g; s/%25/%/g')
+        case "$f" in "$SYNC_MANIFEST"|ccs/*) continue ;; esac
+        if [ -n "$again" ] && [ -f "${tree}/${f}" ] && printf '%s\n' "$again" | grep -qxF -- "$f"; then v=old; fi
+        # A broken link holds no edit: on a new machine the copy is the point
+        if [ -L "${CLAUDE_DIR}/${f}" ] && [ ! -e "${CLAUDE_DIR}/${f}" ]; then v=new; fi
+        case "$v" in
+            old) printf '%s\n' "$f" ;;
+            new)
+                # Here under another name for git, or in the way: Notes.md for notes.md
+                if [ -L "${CLAUDE_DIR}/${f}" ] && [ ! -e "${CLAUDE_DIR}/${f}" ]; then
+                    printf '%s\n' "$f"
+                elif [ -e "${CLAUDE_DIR}/${f}" ] || sync_in_the_way "$f"; then
+                    printf '%s\n' "$f" >&3
+                else
+                    printf '%s\n' "$f"
+                fi ;;
+            both)
+                printf '%s\n' "$f" >&3
+                if [ "$e" != "-" ] && sync_merges "$e" "$p"; then printf '%s\t%s\n' "$e" "$p" >&4; fi ;;
+            left) printf '%s\n' "$f" >&3 ;;
+        esac
+    done < "$list" >> "${list}.write" 3> "${list}.spared" 4> "${list}.merges"
+    SYNC_SPARED=$(cat "${list}.spared")
+    SYNC_MERGES=$(cat "${list}.merges")
+    sync_keep_only "$tree" "${list}.write" || { rm -f "$list" "$list".*; return 1; }
+    rm -f "$list" "$list".*
+}
+
+# Something that is no folder stands where a folder of <path> has to be
+sync_in_the_way() {
+    local at="$1"
+    while :; do
+        case "$at" in */*) at=${at%/*} ;; *) return 1 ;; esac
+        if [ -e "${CLAUDE_DIR}/${at}" ] && [ ! -d "${CLAUDE_DIR}/${at}" ]; then return 0; fi
+    done
+}
+
+# Would git merge what is here (index of sync_compare) with HEAD, from <entry>?
+sync_merges() {
+    local base="${1##* }" p="$2" dir rc=0
+    dir=$(mktemp -d) || return 1
+    { sync_git cat-file blob "$base" > "${dir}/base" && sync_git cat-file blob "HEAD:${p}" > "${dir}/head" \
+        && sync_git cat-file blob "${SYNC_HERE}:${p}" > "${dir}/here"; } 2>/dev/null || rc=1
+    [ "$rc" -ne 0 ] || git merge-file -p "${dir}/here" "${dir}/base" "${dir}/head" >/dev/null 2>&1 || rc=1
+    rm -rf "$dir"
+    return "$rc"
+}
+
+# Take from a tree the files below the allow-listed paths that a list does not name
+sync_keep_only() {
+    local tree="$1" list="$2" p
+    # shellcheck disable=SC2046  # deliberate: a whitespace-separated list
+    set -- $(sync_existing_paths "$tree")
+    [ $# -gt 0 ] || return 0
+    ( cd "$tree" && find "$@" ! -type d -print ) \
+        | LC_ALL=C awk 'FILENAME == ARGV[1] { keep[$0]; next } !($0 in keep)' "$list" - \
+        | while IFS= read -r p; do rm -f "${tree}/${p}" || exit 1; done || return 1
+    ( cd "$tree" && find "$@" -depth -type d -exec rmdir {} + 2>/dev/null ) || true
+}
+
+# sync_overlay <commit> <parent> — that commit with the entries of $SYNC_MERGES
+sync_overlay() {
+    local tree index
+    index=$(mktemp -d) || return 1
+    tree=$( export GIT_INDEX_FILE="${index}/index"
+        sync_git read-tree "$1" && printf '%s\n' "$SYNC_MERGES" | tr '\n' '\0' \
+            | sync_git update-index -z --index-info && sync_git write-tree ) || tree=""
+    rm -rf "$index"
+    [ -n "$tree" ] && sync_git commit-tree "$tree" -p "$2" -m "ccs: what the edits here started from"
+}
+
+# A file edited here and on another machine stayed as it is here. The next push
+# must see an edit of the version it started from, and merge it with theirs: an
+# edit of theirs would undo it. So that is what ~/.claude is in step with. Never
+# pushed: a push replays what comes after refs/ccs/pushed.
+sync_mark_merges() {
+    local upstream pushed tip
+    [ -n "$SYNC_MERGES" ] || return 0
+    upstream=$(sync_git rev-parse --verify -q "refs/remotes/origin/$(sync_branch)") || return 0
+    pushed=$(sync_overlay "$upstream" "$upstream") || return 0
+    tip="$pushed"
+    if [ "$(sync_git rev-parse HEAD)" != "$upstream" ]; then tip=$(sync_overlay HEAD "$pushed") || return 0; fi
+    sync_mark local "$tip"
+    sync_mark pushed "$pushed"
+}
+
+# A restore leaves some paths as they are here: links, the ccs config, and in an
+# additive one what was edited or deleted elsewhere. The next push took that for
+# an edit and put it back over the other machine's. refs/ccs/leftovers is a tree
+# of just those, which tells an edit from a leftover.
+sync_remember_leftovers() {
+    local was="$1" list index tree
+    list=$(mktemp) && index=$(mktemp -d) || return 0
+    SYNC_HERE=""
+    if sync_compare "$list" "$was" && [ -n "$SYNC_HERE" ]; then
+        # shellcheck disable=SC2030  # for these commands only
+        tree=$( export GIT_INDEX_FILE="${index}/index"
+            sync_git read-tree --empty && sync_tree_list "$SYNC_HERE" | CCS_MERGES="$SYNC_MERGES" LC_ALL=C awk '
+                BEGIN {
+                    n = split(ENVIRON["CCS_MERGES"], m, "\n")
+                    for (i = 1; i <= n; i++) merges[substr(m[i], index(m[i], "\t") + 1)]
+                }
+                FILENAME == ARGV[1] {
+                    split($0, f, "\t"); p = substr($0, length(f[1]) + length(f[2]) + 3)
+                    if (f[1] ~ /^(old|left|both|gone)$/ && !(p in merges)) keep[p]
+                    next
+                }
+                substr($0, index($0, "\t") + 1) in keep' "$list" - \
+                | tr '\n' '\0' | sync_git update-index -z --index-info && sync_git write-tree ) || tree=""
+        if [ -n "$tree" ]; then sync_mark leftovers "$tree"; fi
+    fi
+    rm -rf "$list" "$index"
     return 0
 }
 
-# After staging: take HEAD's version of those paths unless they were edited
-# here. Automatic paths only — an explicit push publishes what is here — and
-# only what the remote has, so that a new link is still published.
+# ccs 1.17.2 kept a tree of all ~/.claude instead (refs/ccs/held), of which only
+# the links and the ccs config could be older than HEAD. A link that was never
+# on the remote is not deleted there.
+sync_leftovers_init() {
+    local index tree up
+    if sync_has refs/ccs/leftovers || ! sync_has refs/ccs/held; then return 0; fi
+    index=$(mktemp -d) || return 0
+    up="refs/remotes/origin/$(sync_branch)"
+    # shellcheck disable=SC2030,SC2031  # for these commands only
+    tree=$( export GIT_INDEX_FILE="${index}/index"
+        sync_git read-tree --empty && sync_tree_list refs/ccs/held > "${index}/held" \
+            && { sync_links; printf 'ccs/config\n'; } | while IFS= read -r p; do
+                [ "$SYNC_KIND" != "gist" ] || p=$(printf '%s' "$p" | sed 's/%/%25/g; s#/#%2F#g')
+                CCS_P="$p" LC_ALL=C awk '
+                    BEGIN { t = ENVIRON["CCS_P"] }
+                    { p = substr($0, index($0, "\t") + 1) }
+                    p == t || index(p, t "/") == 1 || index(p, t "%2F") == 1' "${index}/held"
+            done | while IFS= read -r e; do
+                [ -z "$(sync_git log -1 --format=%h "$up" -- ":(literal)${e#*	}" 2>/dev/null)" ] || printf '%s\n' "$e"
+            done | tr '\n' '\0' | sync_git update-index -z --index-info && sync_git write-tree ) || tree=""
+    rm -rf "$index"
+    if [ -n "$tree" ]; then sync_mark leftovers "$tree"; fi
+}
+
+# After staging: a leftover (above) that was not touched since is no edit. Where
+# the remote has a newer version, the automatic paths leave that one; an explicit
+# push publishes what is here. Where another machine deleted it, no push brings
+# it back, and SYNC_DROPPED lists it. With `look`, nothing is noted down.
 sync_drop_unedited() {
-    local p files
-    [ -n "${CCS_SYNC_BATCH:-}" ] || return 0
-    sync_git rev-parse --verify -q refs/ccs/held >/dev/null 2>&1 || return 0
-    files=$(sync_git ls-tree -r -z --name-only HEAD 2>/dev/null | tr '\0' '\n') || return 0
-    { sync_links; printf 'ccs/config\n'; } | while IFS= read -r p; do
-        set -- ":(literal)$p"
-        if [ "$SYNC_KIND" = "gist" ]; then
-            p=$(printf '%s' "$p" | sed 's/%/%25/g; s#/#%2F#g')
-            set -- ":(literal)$p" "${p}%2F*"
-        fi
-        printf '%s\n' "$files" | CCS_P="$p" awk '
-            BEGIN { p = ENVIRON["CCS_P"]; rc = 1 }
-            $0 == p || index($0, p "/") == 1 || index($0, p "%2F") == 1 { rc = 0 }
-            END { exit rc }' || continue
-        sync_git diff --cached --quiet refs/ccs/held -- "$@" 2>/dev/null || continue
-        # Edited, by a commit that did not reach the remote
-        ! sync_has refs/ccs/local || sync_git diff --quiet HEAD refs/ccs/local -- "$@" 2>/dev/null || continue
-        sync_git reset --quiet HEAD -- "$@" >/dev/null 2>&1 || true
-        sync_git clean -fdxq -- "$@" >/dev/null 2>&1 || true
-        sync_git checkout --quiet -- "$@" >/dev/null 2>&1 || true
-    done
+    local lists here v p f edited=""
+    SYNC_DROPPED=""
+    sync_leftovers_init
+    sync_has refs/ccs/leftovers || return 0
+    lists=$(mktemp -d) && here=$(sync_git write-tree) || return 1
+    { sync_tree_list "$here" > "${lists}/here" && sync_tree_list HEAD > "${lists}/head" \
+        && sync_tree_list refs/ccs/local > "${lists}/local" && sync_tree_list refs/ccs/leftovers > "${lists}/left"; } || return 1
+    # "local" differs from HEAD where an edit was committed that never arrived
+    LC_ALL=C awk -v dir="${lists}/" '
+        { i = index($0, "\t"); e = substr($0, 1, i - 1); p = substr($0, i + 1) }
+        FILENAME == dir "here"  { here[p] = e; next }
+        FILENAME == dir "head"  { head[p] = e; next }
+        FILENAME == dir "local" { any = 1; local_[p] = e; next }
+        here[p] != e { print "edited\t" p; next }
+        any && local_[p] != head[p] { next }
+        head[p] == "" { print "gone\t" p; next }
+        head[p] != e { print "older\t" p }' \
+        "${lists}/here" "${lists}/head" "${lists}/local" "${lists}/left" > "${lists}/found" || return 1
+    while IFS="$(printf '\t')" read -r v p; do
+        case "$v" in
+            edited) edited=1; continue ;;
+            older)  [ -n "${CCS_SYNC_BATCH:-}" ] || continue ;;
+            gone)
+                f="$p"
+                [ "$SYNC_KIND" != "gist" ] || f=$(printf '%s' "$p" | sed 's/%2F/\//g; s/%25/%/g')
+                SYNC_DROPPED="${SYNC_DROPPED:+$SYNC_DROPPED
+}$f" ;;
+        esac
+        sync_git reset --quiet HEAD -- ":(literal)$p" >/dev/null 2>&1 || true
+        sync_git clean -fdxq -- ":(literal)$p" >/dev/null 2>&1 || true
+        [ "$v" = "gone" ] || sync_git checkout --quiet -- ":(literal)$p" >/dev/null 2>&1 || return 1
+    done < "${lists}/found"
+    # Edited once, it is no leftover any more: going back to that text is an edit
+    if [ -n "$edited" ] && [ "${1:-}" != "look" ]; then
+        # shellcheck disable=SC2031  # for these commands only
+        here=$( export GIT_INDEX_FILE="${lists}/index"
+            sync_git read-tree refs/ccs/leftovers \
+                && sed -n 's/^edited	/0 0000000000000000000000000000000000000000	/p' "${lists}/found" \
+                | tr '\n' '\0' | sync_git update-index -z --index-info && sync_git write-tree ) || here=""
+        if [ -n "$here" ]; then sync_mark leftovers "$here"; fi
+    fi
+    rm -rf "$lists"
     return 0
+}
+
+sync_report_dropped() {
+    [ -n "${SYNC_DROPPED:-}" ] || return 0
+    note "Not backed up, because another machine deleted it and it was not edited here since:"
+    sync_print_list "$SYNC_DROPPED" >&2
 }
 
 sync_prune_mode() {
     if [ "$SYNC_PRUNE" = "false" ]; then printf 'false'; else printf 'true'; fi
 }
 
-# Finish a restore that was killed halfway
+# Finish a restore that was killed halfway. `sync_recover pull`: a pull follows,
+# which brings back what is missing when this cannot.
 sync_recover() {
     local sha snap prune
     [ -f "$SYNC_CRITICAL_FILE" ] || return 0
+    if ! sync_interrupted; then
+        rm -f "$SYNC_CRITICAL_FILE"
+        return 0
+    fi
     sha=$(sed -n 1p "$SYNC_CRITICAL_FILE" 2>/dev/null) || sha=""
     snap=$(sed -n 2p "$SYNC_CRITICAL_FILE" 2>/dev/null) || snap=""
     if [ -n "$sha" ] && [ "$sha" != "import" ] && sync_git reset --hard --quiet "$sha" 2>/dev/null; then
@@ -5296,10 +5757,14 @@ sync_recover() {
         prune=$(sed -n 3p "$SYNC_CRITICAL_FILE" 2>/dev/null) || prune=""
         [ -n "$prune" ] || prune=$(sync_prune_mode)
         SYNC_MERGE_CCS=$(sed -n 4p "$SYNC_CRITICAL_FILE" 2>/dev/null) || SYNC_MERGE_CCS=""
+        SYNC_BASE=$(sed -n 5p "$SYNC_CRITICAL_FILE" 2>/dev/null) || SYNC_BASE=""
         sync_restore "$prune"
         SYNC_MERGE_CCS=""
+        SYNC_BASE=""
     elif [ -n "$snap" ] && [ -d "$snap" ]; then
         sync_refill "$snap"
+    elif [ "${1:-}" != "pull" ]; then
+        die "a restore was interrupted and cannot be finished from here: files may be missing from $CLAUDE_DIR, and a push would delete them from the remote. Run 'ccs sync pull' first"
     fi
     rm -f "$SYNC_CRITICAL_FILE" 2>/dev/null || true
     return 0
@@ -5308,17 +5773,20 @@ sync_recover() {
 # sync_refill <snapshot> — what was restored is not at hand any more, an import
 # for one: put back the files that are missing from ~/.claude, change no other.
 sync_refill() {
-    local snap="$1" tree f
-    tree=$(mktemp -d)
+    local snap="$1" f
+    SYNC_TREE=$(mktemp -d) || die "could not create a temporary folder"
     # shellcheck disable=SC2046  # deliberate: a whitespace-separated list
-    sync_copy_tree "$snap" "$tree" $(sync_existing_paths "$snap")
-    ( cd "$tree" && find . -type f ) | while IFS= read -r f; do
-        if [ -e "${CLAUDE_DIR}/${f}" ]; then rm -f "${tree}/${f}"; fi
+    sync_copy_tree "$snap" "$SYNC_TREE" $(sync_existing_paths "$snap") \
+        || sync_stop "a restore was interrupted, and its snapshot $snap could not be read whole"
+    ( cd "$SYNC_TREE" && find . -type f ) | while IFS= read -r f; do
+        if [ -e "${CLAUDE_DIR}/${f}" ]; then rm -f "${SYNC_TREE}/${f}"; fi
     done
     sync_backup_claude
-    sync_apply "$tree" false
+    SYNC_MARKER=$(printf 'import\n%s' "$snap")
+    sync_apply "$SYNC_TREE" false
     sync_reattach_ccs_hooks
-    rm -rf "$tree"
+    rm -rf "$SYNC_TREE"
+    SYNC_TREE=""
     note "A restore was interrupted — the files it had removed are back in $CLAUDE_DIR"
 }
 
@@ -5331,7 +5799,7 @@ sync_fetch_rebase() {
         return 0        # remote branch does not exist yet — first push will create it
     fi
     if ! sync_git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-        sync_git reset --hard --quiet "origin/${branch}"
+        sync_git reset --hard --quiet "origin/${branch}" || return 1
         return 0
     fi
     # What was pushed already is on the remote, perhaps reworked since: replay
@@ -5359,34 +5827,53 @@ sync_push_remote() {
 #
 # `core.quotePath` is on by default, so a path with any non-ASCII byte comes
 # back from `git ls-files` as `"skills/caf\303\251/SKILL.md"` — quotes and
-# octal escapes included. `cp` then misses a file that is really there, `||
-# true` hides it, the pull drops it, and the next push deletes it from the
-# remote as well. The same goes for a quote, a tab or a backslash, which
+# octal escapes included. `cp` then misses a file that is really there, and the
+# pull drops it. The same goes for a quote, a tab or a backslash, which
 # core.quotePath=false leaves quoted: only -z names the files that exist.
+#
+# A file that could not be copied is named and ends the restore: a mirror would
+# delete it here, and the next push would delete it from the remote.
 sync_materialize() {
-    local repo="$1" dest="$2" kind="$3" f
-    rm -rf "$dest"
-    mkdir -p "$dest"
-    ( cd "$repo" && git ls-files -z | tr '\0' '\n' ) 2>/dev/null | while IFS= read -r f; do
+    local repo="$1" dest="$2" kind="$3" list lost mode f
+    { rm -rf "$dest" && mkdir -p "$dest" && list=$(mktemp); } || return 1
+    if ! ( cd "$repo" && git ls-files -s -z ) > "$list" 2>/dev/null; then
+        rm -f "$list"
+        return 1
+    fi
+    # A name that holds a newline cannot be restored, and ccs publishes none.
+    # Patterns with both brackets: bash 3.2 ends the $( at a lone one
+    lost=$(tr '\n\0' '\1\n' < "$list" | awk 'index($0, "\1") == 0' | while IFS= read -r f; do
+        mode=${f%% *}
+        f=${f#*	}
         [ -n "$f" ] || continue
         sync_path_is_contained "$f" || continue
-        # ccs never publishes a link (tar -h), and following one someone else
-        # committed would copy a local file of its choosing into ~/.claude
-        if [ -L "${repo}/${f}" ]; then
-            warn "ignoring a symlink in the remote: $f"
-            continue
-        fi
-        mkdir -p "${dest}/$(dirname "$f")"
-        cp -p "${repo}/${f}" "${dest}/${f}" 2>/dev/null || true
-    done
-    if [ "$kind" = "gist" ]; then
-        sync_unflatten_tree "$dest"
+        case "$mode" in
+            (120000)
+                # ccs never publishes a link (tar -h), and following one someone else
+                # committed would copy a local file of its choosing into ~/.claude
+                warn "ignoring a symlink in the remote: $f"
+                continue ;;
+            (160000)
+                # Pushed by an old ccs for a skill that is a checkout: it has no file
+                warn "ignoring a repository without content in the remote: $f"
+                continue ;;
+        esac
+        { mkdir -p "$(dirname "${dest}/${f}")" && [ ! -L "${repo}/${f}" ] \
+            && cp -p "${repo}/${f}" "${dest}/${f}"; } 2>/dev/null || printf '%s\n' "$f"
+    done)
+    rm -f "$list"
+    if [ -n "$lost" ]; then
+        warn "could not copy these files of the backup:"
+        sync_print_list "$lost" >&2
+        return 1
     fi
-    return 0
+    if [ "$kind" = "gist" ]; then
+        sync_unflatten_tree "$dest" || return 1
+    fi
 }
 
 sync_backup_claude() {
-    local stamp dest paths n=1
+    local stamp dest paths dead unread p n=1
     stamp=$(date -u '+%Y%m%d-%H%M%S' 2>/dev/null || date +%s)
     dest="${SYNC_BACKUP_DIR}/${stamp}"
     # Two restores within the same second used to share a snapshot directory:
@@ -5396,36 +5883,42 @@ sync_backup_claude() {
         n=$((n + 1))
         dest="${SYNC_BACKUP_DIR}/${stamp}-${n}"
     done
-    paths=$(sync_existing_paths "$CLAUDE_DIR")
     SYNC_LAST_BACKUP=""
     SYNC_UNSAVED=""
-    [ -n "$paths" ] || return 0
-    mkdir -p "$dest"
+    unread=$(sync_closed)
+    [ -z "$unread" ] || sync_stop "cannot enter these folders of $CLAUDE_DIR, so nothing was restored:
+$(sync_print_list "$unread")"
+    paths=$(sync_existing_paths "$CLAUDE_DIR")
+    dead=$(sync_dead_links)
+    [ -n "${paths}${dead}" ] || return 0
+    mkdir -p "$dest" || sync_stop "could not create the snapshot $dest — nothing was restored"
     # shellcheck disable=SC2086  # deliberate: $paths is a whitespace-separated list
-    sync_copy_tree "$CLAUDE_DIR" "$dest" $paths
+    sync_copy_tree "$CLAUDE_DIR" "$dest" $paths || true
+    unread=$(sync_unread "$dest") \
+        || { rm -rf "$dest"; sync_stop "git could not tell which files in $CLAUDE_DIR are ignored — nothing was restored"; }
+    if [ -n "$unread" ]; then
+        rm -rf "$dest"
+        sync_stop "could not read or copy these files of $CLAUDE_DIR to the snapshot, so nothing was restored:
+$(sync_print_list "$unread")
+    Check their permissions and the free space on the disk."
+    fi
+    # What git ignores stays where it is. Nowhere else, so no half of it here
+    SYNC_UNSAVED="$SYNC_UNCOPIED"
+    while IFS= read -r p; do
+        [ -z "$p" ] || rm -rf "${dest:?}/${p}"
+    done <<EOF
+$SYNC_UNSAVED
+EOF
+    # A broken link has no content to copy, so it is kept as a link
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        { mkdir -p "$(dirname "${dest}/${p}")" && cp -RP "${CLAUDE_DIR}/${p}" "${dest}/${p}"; } 2>/dev/null \
+            || { rm -rf "$dest"; sync_stop "could not copy ${CLAUDE_DIR}/${p} to the snapshot — nothing was restored"; }
+    done <<EOF
+$dead
+EOF
     SYNC_LAST_BACKUP="$dest"
-    # shellcheck disable=SC2086
-    SYNC_UNSAVED=$(sync_not_saved "$dest" $paths)
     return 0
-}
-
-# sync_not_saved <snapshot> <paths...> — what the snapshot could not take, since
-# it is not readable. A restore must leave it alone: it would be nowhere else.
-# A dead link has no content to copy, so it is kept as a link.
-sync_not_saved() {
-    local dest="$1" f
-    shift
-    ( cd "$CLAUDE_DIR" && find "$@" \( -name .git -o -name node_modules \) -prune -o -print 2>/dev/null || true ) \
-        | while IFS= read -r f; do
-            if [ -L "${CLAUDE_DIR}/${f}" ]; then
-                [ -e "${CLAUDE_DIR}/${f}" ] || [ -e "${dest}/${f}" ] \
-                    || cp -RP "${CLAUDE_DIR}/${f}" "${dest}/${f}" 2>/dev/null || true
-            elif [ -d "${CLAUDE_DIR}/${f}" ]; then
-                { [ -r "${CLAUDE_DIR}/${f}" ] && [ -x "${CLAUDE_DIR}/${f}" ]; } || printf '%s\n' "$f"
-            elif [ -f "${CLAUDE_DIR}/${f}" ] && [ ! -e "${dest}/${f}" ]; then
-                printf '%s\n' "$f"
-            fi
-        done
 }
 
 # Every allow-listed path, or entry of an allow-listed directory, that is a
@@ -5541,7 +6034,7 @@ sync_save_rules() {
 # next pull deletes them. So they are added to what the remote has. A rule that
 # another machine removed stays removed: the base is what was last in step.
 sync_merge_rules() {
-    local tree="$1" p name base
+    local tree="$1" prune="$2" p name base
     [ -d "${SYNC_KEEP_DIR}/rules" ] || return 0
     base=$(mktemp -d)
     ( cd "${SYNC_KEEP_DIR}/rules" && find . -type f ) | sed 's|^\./||' | while IFS= read -r p; do
@@ -5549,6 +6042,8 @@ sync_merge_rules() {
         case "$p" in
             */*/*) [ -d "${tree}/$(printf '%s' "$p" | cut -d/ -f1,2)" ] || continue ;;
         esac
+        # An additive restore leaves this one as it is here
+        [ "$prune" = "true" ] || [ -f "${tree}/${p}" ] || continue
         name="$p"
         [ "$SYNC_KIND" != "gist" ] || name=$(printf '%s' "$p" | sed 's/%/%25/g; s#/#%2F#g')
         : > "${base}/base"
@@ -5566,8 +6061,8 @@ sync_merge_rules() {
 
 # sync_apply <tree> <prune> — the only function that writes into ~/.claude
 sync_apply() {
-    local tree="$1" prune="$2" p held before=""
-    mkdir -p "$CLAUDE_DIR"
+    local tree="$1" prune="$2" p held before="" failed
+    mkdir -p "$CLAUDE_DIR" || sync_stop "cannot write to $CLAUDE_DIR — nothing was restored"
     # Held paths never come from the remote (an older ccs may have pushed them,
     # and extracting into a linked directory fails). On a mirror restore the
     # local ones are moved aside, since their parent is about to be deleted.
@@ -5578,50 +6073,101 @@ sync_apply() {
         sync_put_back "$before"
     fi
     held=$(sync_held_paths) \
-        || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was restored"
+        || sync_stop "git could not tell which files in $CLAUDE_DIR are ignored — nothing was restored"
     held=$(printf '%s\n%s\n' "$before" "$held" | sed '/^$/d' | sync_topmost)
     SYNC_HELD="$held"
-    { mkdir -p "${SYNC_KEEP_DIR}/files" && sync_save_rules "$tree" "$held" && printf '%s\n' "$held" > "${SYNC_KEEP_DIR}/list.new" \
+    # What an interrupted restore moved away is in its snapshot
+    rm -rf "${SYNC_KEEP_DIR}/old"
+    { mkdir -p "${SYNC_KEEP_DIR}/files" "${SYNC_KEEP_DIR}/old" && sync_save_rules "$tree" "$held" && printf '%s\n' "$held" > "${SYNC_KEEP_DIR}/list.new" \
         && mv "${SYNC_KEEP_DIR}/list.new" "${SYNC_KEEP_DIR}/list"; } \
-        || die "cannot write to $CLAUDE_DIR — nothing was restored"
-    sync_merge_rules "$tree" \
-        || die "cannot merge the .gitignore files of $CLAUDE_DIR — nothing was restored"
+        || sync_stop "cannot write to $CLAUDE_DIR — nothing was restored"
+    sync_merge_rules "$tree" "$prune" \
+        || sync_stop "cannot merge the .gitignore files of $CLAUDE_DIR — nothing was restored"
     while IFS= read -r p; do
-        [ -n "$p" ] || continue
-        rm -rf "${tree:?}/${p}"
-        if [ "$prune" = "true" ] && { [ -e "${CLAUDE_DIR}/${p}" ] || [ -L "${CLAUDE_DIR}/${p}" ]; }; then
-            mkdir -p "$(dirname "${SYNC_KEEP_DIR}/files/${p}")"
-            mv "${CLAUDE_DIR}/${p}" "${SYNC_KEEP_DIR}/files/${p}" \
-                || die "could not set ${CLAUDE_DIR}/${p} aside — the restore stopped, run it again"
-        fi
+        [ -z "$p" ] || rm -rf "${tree:?}/${p}"
     done <<EOF
 $held
 EOF
+    if [ "$prune" != "true" ]; then
+        ( cd "$tree" && for p in $SYNC_PATHS; do [ ! -e "$p" ] || find "$p" ! -type d -print || exit 1; done ) > "${SYNC_KEEP_DIR}/write" \
+            || sync_stop "cannot write to $CLAUDE_DIR — nothing was restored"
+    fi
+    # From here on ~/.claude changes: what was there is moved, never deleted,
+    # until all the rest is in place
+    { printf '%s\n' "$SYNC_MARKER" > "${SYNC_CRITICAL_FILE}.new" && mv "${SYNC_CRITICAL_FILE}.new" "$SYNC_CRITICAL_FILE"; } \
+        || sync_stop "cannot write to $CONFIG_DIR — nothing was restored"
+    SYNC_DONE=""
+    if [ "$prune" = "true" ]; then
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            if [ -e "${CLAUDE_DIR}/${p}" ] || [ -L "${CLAUDE_DIR}/${p}" ]; then
+                { mkdir -p "$(dirname "${SYNC_KEEP_DIR}/files/${p}")" \
+                    && mv "${CLAUDE_DIR}/${p}" "${SYNC_KEEP_DIR}/files/${p}"; } || sync_undo "could not set ${CLAUDE_DIR}/${p} aside"
+            fi
+        done <<EOF
+$held
+EOF
+        for p in $SYNC_PATHS; do
+            [ ! -e "${tree}/${p}" ] && [ ! -e "${CLAUDE_DIR}/${p}" ] && continue
+            sync_move_old "$p"
+        done
+    else
+        while IFS= read -r p; do
+            [ -z "$p" ] || sync_move_old "$p"
+        done < "${SYNC_KEEP_DIR}/write"
+    fi
+    # Named after this process: that of a killed one says nothing about this one
+    rm -f "${SYNC_KEEP_DIR}/failed.$$"
     for p in $SYNC_PATHS; do
-        if [ -e "${tree}/${p}" ]; then
-            if [ "$prune" = "true" ]; then
-                rm -rf "${CLAUDE_DIR:?}/${p}"
-            fi
-            mkdir -p "$(dirname "${CLAUDE_DIR}/${p}")"
-            # Additive restores extract over whatever is already there, and one
-            # path can legitimately refuse — bsdtar will not extract through a
-            # directory symlink. Under set -e that killed the loop midway, so
-            # every path after it was silently skipped, the ccs hooks were never
-            # reattached and the temp tree leaked. Report the path and carry on.
-            if ! ( cd "$tree" && tar -cf - "$p" ) | ( cd "$CLAUDE_DIR" && tar -xf - ); then
-                warn "could not restore $p — left as it was"
-            fi
-        elif [ "$prune" = "true" ] && [ -e "${CLAUDE_DIR}/${p}" ]; then
-            rm -rf "${CLAUDE_DIR:?}/${p}"
-        fi
+        [ -e "${tree}/${p}" ] || continue
+        failed=""
+        mkdir -p "$(dirname "${CLAUDE_DIR}/${p}")" || failed=1
+        [ -n "$failed" ] || { ( cd "$tree" && tar -cf - "$p" ) || : > "${SYNC_KEEP_DIR}/failed.$$"; } \
+            | ( cd "$CLAUDE_DIR" && tar -xf - ) || failed=1
+        if [ -n "$failed" ] || [ -e "${SYNC_KEEP_DIR}/failed.$$" ]; then sync_undo "could not restore $p"; fi
     done
     sync_put_back "$held" last
     if [ -n "$(find "${SYNC_KEEP_DIR}/files" ! -type d 2>/dev/null | head -n 1)" ]; then
-        warn "some files could not be put back — they are in ${SYNC_KEEP_DIR}/files, and the next sync tries again"
-        return 0
+        die "some files could not be put back — they are in ${SYNC_KEEP_DIR}/files, and the next sync tries again"
     fi
     rm -rf "$SYNC_KEEP_DIR"
     return 0
+}
+
+# Set what is in the way of a restore aside, until the restore is whole
+sync_move_old() {
+    SYNC_DONE="${SYNC_DONE}${1}
+"
+    if [ -e "${CLAUDE_DIR}/${1}" ] || [ -L "${CLAUDE_DIR}/${1}" ]; then
+        { mkdir -p "$(dirname "${SYNC_KEEP_DIR}/old/${1}")" && mv "${CLAUDE_DIR}/${1}" "${SYNC_KEEP_DIR}/old/${1}"; } \
+            || { SYNC_DONE=${SYNC_DONE%"${1}
+"}; sync_undo "could not set ${CLAUDE_DIR}/${1} aside"; }
+    fi
+}
+
+# sync_undo <reason> — a full disk, a folder that cannot be written: ~/.claude
+# goes back to what it was before the restore
+sync_undo() {
+    local p left old="${SYNC_KEEP_DIR}/old"
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        rm -rf "${CLAUDE_DIR:?}/${p}" 2>/dev/null || true
+        if [ -e "${old}/${p}" ] || [ -L "${old}/${p}" ]; then
+            mkdir -p "$(dirname "${CLAUDE_DIR}/${p}")" && mv "${old}/${p}" "${CLAUDE_DIR}/${p}" || true
+        fi
+    done <<EOF
+$SYNC_DONE
+EOF
+    sync_put_back "$SYNC_HELD" || true
+    left=$(find "${SYNC_KEEP_DIR}/files" "$old" ! -type d 2>/dev/null | head -n 1)
+    [ -z "$left" ] || die "${1}, and not everything could be put back: it is in ${SYNC_KEEP_DIR}, and in ${SYNC_LAST_BACKUP:-no snapshot}. The next sync tries again"
+    # As it was, which is still half restored when it was before
+    if [ -z "${SYNC_RESUMED:-}" ]; then
+        rm -rf "$SYNC_KEEP_DIR"
+        rm -f "$SYNC_CRITICAL_FILE"
+    fi
+    sync_clean
+    die "$1 — $CLAUDE_DIR was put back as it was"
 }
 
 # Fold a synced ccs config into the local one. An api_key is only ever written
@@ -5629,9 +6175,18 @@ EOF
 # `foreign` — an import from someone else — the endpoint of a provider that has
 # a local key stays too: taking theirs would send your key to it.
 sync_merge_ccs_config() {
-    local remote="${1}/ccs/config" foreign="${2:-}" section="" line key value local_val count=0
+    local remote="${1}/ccs/config" foreign="${2:-}" prune="${3:-true}" was="${4:-}"
+    local section="" line key value local_val count=0 base=""
     [ -f "$remote" ] || return 0
     parse_config || true
+    # An additive restore replaces a value only when it was not edited here
+    # shellcheck disable=SC1010  # "done" is no keyword here
+    if [ "$prune" != "true" ]; then
+        if [ "$SYNC_KIND" = "gist" ]; then base="ccs%2Fconfig"; else base="ccs/config"; fi
+        if [ -z "$was" ] || ! base=$(sync_git cat-file blob "${was}:${base}" 2>/dev/null); then
+            base=$(default_config)
+        fi
+    fi
     while IFS= read -r line || [ -n "$line" ]; do
         line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         case "$line" in
@@ -5671,6 +6226,11 @@ sync_merge_ccs_config() {
             warn "[$section] keeps its base_url: it has an API key here, and the import points it at $value"
             continue
         fi
+        if [ "$prune" != "true" ]; then
+            local_val=$(get_cfg "$section" "$key")
+            [ "$value" != "$local_val" ] || continue
+            if [ -n "$local_val" ] && [ "$local_val" != "$(sync_config_value "$base" "$section" "$key")" ]; then continue; fi
+        fi
         config_set "$section" "$key" "$value"
         count=$((count + 1))
     done < "$remote"
@@ -5678,6 +6238,17 @@ sync_merge_ccs_config() {
         info "Merged $count setting(s) into $CONFIG_FILE (API keys left alone)"
     fi
     return 0
+}
+
+# sync_config_value <config text> <section> <key>
+sync_config_value() {
+    printf '%s\n' "$1" | awk -v want="$2" -v k="$3" '
+        /^[ \t]*\[/ { s = $0; sub(/^[ \t]*\[/, "", s); sub(/\].*/, "", s); next }
+        s == want && index($0, "=") {
+            n = substr($0, 1, index($0, "=") - 1); gsub(/[ \t]/, "", n)
+            if (n == k) { v = substr($0, index($0, "=") + 1); gsub(/^[ \t]+|[ \t]+$/, "", v) }
+        }
+        END { print v }'
 }
 
 sync_write_state() {
@@ -5703,10 +6274,24 @@ sync_preview() {
             printf '  %s+%s  %s\n' "${C_GREEN}" "${C_RESET}" "$p"
         elif [ "$prune" = "true" ] && [ -e "${CLAUDE_DIR}/${p}" ]; then
             printf '  %s-%s  %s %s(removed)%s\n' "${C_RED}" "${C_RESET}" "$p" "${C_DIM}" "${C_RESET}"
+        elif [ -e "${CLAUDE_DIR}/${p}" ]; then
+            printf '  %s=%s  %s%s%s\n' "${C_DIM}" "${C_RESET}" "${C_DIM}" "$p" "${C_RESET}"
         fi
     done
     printf '\n'
     return 0
+}
+
+sync_report_spared() {
+    [ -n "${SYNC_SPARED:-}" ] || return 0
+    warn "left as they are here, though the remote has another version:"
+    sync_print_list "$SYNC_SPARED" >&2
+    if [ -n "${1:-}" ]; then
+        printf '    %s\n' "$1" >&2
+    else
+        printf '%s\n' "    The next 'ccs sync push' merges yours into it, or replaces it where both" \
+            "    changed the same lines. To take the remote's, move yours away and pull again." >&2
+    fi
 }
 
 # --- Sync commands ---
@@ -5800,12 +6385,13 @@ cmd_sync_push() {
     load_sync_cfg
     sync_require_remote
     sync_lock_or_die
+    if [ -n "$dry" ]; then sync_preview_only; fi
     sync_ensure_worktree
     if [ -n "${CCS_SYNC_BATCH:-}" ] && sync_never_synced; then
         die "this machine never synced — run 'ccs sync pull' or 'ccs sync push' once first"
     fi
     sync_recover
-    sync_rewind ask
+    sync_rewind ask || die "could not prepare $SYNC_DIR — nothing was pushed"
     sync_stage || die "nothing to back up — $CLAUDE_DIR holds none of: $SYNC_PATHS"
     sync_record_ignored
     if [ -z "${CCS_SYNC_BATCH:-}" ]; then sync_report_ignored; fi
@@ -5816,8 +6402,8 @@ cmd_sync_push() {
         fi
     fi
 
-    sync_add
-    sync_drop_unedited
+    { sync_add && sync_drop_unedited; } || die "could not write to $SYNC_DIR — nothing was pushed"
+    if [ -z "${CCS_SYNC_BATCH:-}" ]; then sync_report_dropped; fi
     local changed=""
     if [ -n "$(sync_git status --porcelain)" ]; then
         if [ -n "$dry" ]; then
@@ -5826,10 +6412,11 @@ cmd_sync_push() {
             printf '\n  %sDry run — nothing was pushed%s\n\n' "${C_DIM}" "${C_RESET}"
             return 0
         fi
-        sync_git commit -q -m "ccs sync from $(uname -n 2>/dev/null || printf 'unknown')"
+        sync_git commit -q -m "ccs sync from $(uname -n 2>/dev/null || printf 'unknown')" \
+            || die "could not write to $SYNC_DIR — nothing was pushed"
         changed=1
     elif [ -n "$dry" ]; then
-        info "Nothing to push — the remote already matches $CLAUDE_DIR"
+        info "Nothing to push — $CLAUDE_DIR has no change to publish"
         return 0
     fi
 
@@ -5850,7 +6437,7 @@ cmd_sync_push() {
 }
 
 cmd_sync_pull() {
-    local additive="" dry="" prune="true" rc=0 tree before
+    local additive="" dry="" prune="true" rc=0 before
     while [ $# -gt 0 ]; do
         case "$1" in
             --additive) additive=1 ;;
@@ -5863,20 +6450,29 @@ cmd_sync_pull() {
     require_git
     load_sync_cfg
     sync_require_remote
+    if [ -n "$additive" ] || [ "$SYNC_PRUNE" = "false" ]; then
+        prune="false"
+    fi
     sync_lock_or_die
     # A session start is not a request to mirror the remote: an edit made since
     # the last push would be gone. Sync both ways instead, like `sync auto`.
     if [ -n "${CCS_SYNC_BATCH:-}" ] && [ -z "$dry" ]; then
-        sync_auto_once || die "sync failed"
+        sync_auto_once || rc=$?
+        [ "$rc" -ne 4 ] || die "this machine never synced — run 'ccs sync pull' or 'ccs sync push' once first"
+        [ "$rc" -eq 0 ] || die "sync failed"
         return 0
     fi
+    if [ -n "$dry" ]; then sync_preview_only; fi
     sync_ensure_worktree
-    [ -n "$dry" ] || sync_recover
+    sync_recover pull
     # The working copy is a pure mirror; drop leftovers from an interrupted push
     sync_git reset --hard --quiet HEAD >/dev/null 2>&1 || true
     sync_git clean -fdxq >/dev/null 2>&1 || true
     sync_unwind
     before=$(sync_git rev-parse --verify -q HEAD 2>/dev/null) || before=""
+    SYNC_BASE=""
+    # A working copy from an older ccs has no refs/ccs/local
+    if ! sync_has refs/ccs/local && [ -f "$SYNC_STATE_FILE" ]; then SYNC_BASE="$before"; fi
 
     sync_fetch_rebase || rc=$?
     case "$rc" in
@@ -5884,36 +6480,39 @@ cmd_sync_pull() {
         2)
             # A pull asks for the remote's version, and `push` sends people here
             # on a conflict: refusing as well left no way out
+            # The edits in those commits are edits, compared with what is published
+            SYNC_BASE=$(sync_published refs/ccs/local)
             sync_git reset --hard --quiet "origin/$(sync_branch)"
-            warn "changes that were never pushed conflict with the remote — the remote wins, the local version is in the snapshot"
+            if [ "$prune" = "true" ]; then
+                warn "changes that were never pushed conflict with the remote — the remote wins, the local version is in the snapshot"
+            fi
             ;;
     esac
 
-    tree=$(mktemp -d)
-    sync_materialize "$SYNC_DIR" "$tree" "$SYNC_KIND"
-    if [ ! -f "${tree}/${SYNC_MANIFEST}" ] && [ -z "$(sync_existing_paths "$tree")" ]; then
-        rm -rf "$tree"
+    SYNC_TREE=$(mktemp -d) || die "could not create a temporary folder"
+    sync_materialize "$SYNC_DIR" "$SYNC_TREE" "$SYNC_KIND" || die "the backup could not be read whole — nothing was restored"
+    if [ ! -f "${SYNC_TREE}/${SYNC_MANIFEST}" ] && [ -z "$(sync_existing_paths "$SYNC_TREE")" ]; then
         die "the remote holds no ccs backup yet — run 'ccs sync push' first"
-    fi
-    sync_rewrite_home "$tree" show
-
-    if [ -n "$additive" ] || [ "$SYNC_PRUNE" = "false" ]; then
-        prune="false"
     fi
 
     if [ -n "$dry" ]; then
-        sync_preview "$tree" "$prune"
+        sync_rewrite_home "$SYNC_TREE" show || die "the backup could not be read whole"
+        if [ "$prune" != "true" ]; then
+            [ -n "$SYNC_BASE" ] || SYNC_BASE=$(sync_git rev-parse --verify -q refs/ccs/local 2>/dev/null) || SYNC_BASE=""
+            sync_spare_edits "$SYNC_TREE" "$SYNC_BASE" || die "could not compare $CLAUDE_DIR with the backup"
+        fi
+        sync_preview "$SYNC_TREE" "$prune"
+        sync_report_spared
         printf '  %sDry run — %s was not touched%s\n\n' "${C_DIM}" "$CLAUDE_DIR" "${C_RESET}"
-        rm -rf "$tree"
-        [ -z "$before" ] || sync_git reset --hard --quiet "$before"
         return 0
     fi
 
-    rm -rf "$tree"
+    rm -rf "$SYNC_TREE"
     SYNC_MERGE_CCS=1
     sync_restore "$prune"
-    sync_mark pushed "origin/$(sync_branch)"
+    [ -n "$SYNC_MERGES" ] || sync_mark pushed "origin/$(sync_branch)"
     sync_write_state
+    sync_report_spared
 
     if [ "$prune" = "true" ]; then
         info "Restored $CLAUDE_DIR from ${C_CYAN}${SYNC_REMOTE}${C_RESET} ${C_DIM}(mirror)${C_RESET}"
@@ -5952,19 +6551,33 @@ cmd_sync_import() {
     kind=$(sync_detect_kind "${tmp}/repo")
     head=$(git -C "${tmp}/repo" rev-parse HEAD 2>/dev/null) || head=""
     tree="${tmp}/tree"
-    sync_materialize "${tmp}/repo" "$tree" "$kind"
+    sync_materialize "${tmp}/repo" "$tree" "$kind" || { rm -rf "$tmp"; die "$remote could not be read whole — nothing was imported"; }
     if [ -z "$(sync_existing_paths "$tree")" ]; then
         rm -rf "$tmp"
         die "$remote does not look like a ccs config backup"
     fi
-    sync_rewrite_home "$tree" show
+    sync_rewrite_home "$tree" show || { rm -rf "$tmp"; die "$remote could not be read whole — nothing was imported"; }
 
     if [ -n "$additive" ]; then
         prune="false"
+        SYNC_SPARED=""
+        # Nothing tells an edit from an old version here: what exists stays
+        # shellcheck disable=SC2046  # deliberate: a whitespace-separated list
+        ( cd "$tree" && find $(sync_existing_paths "$tree") ! -type d -print ) > "${tmp}/files"
+        while IFS= read -r reply; do
+            if [ -e "${CLAUDE_DIR}/${reply}" ] || sync_in_the_way "$reply"; then
+                cmp -s "${tree}/${reply}" "${CLAUDE_DIR}/${reply}" 2>/dev/null || printf '%s\n' "$reply" >&3
+            else
+                printf '%s\n' "$reply"
+            fi
+        done < "${tmp}/files" > "${tmp}/write" 3> "${tmp}/spared"
+        SYNC_SPARED=$(cat "${tmp}/spared")
+        sync_keep_only "$tree" "${tmp}/write" || { rm -rf "$tmp"; die "could not compare the import with $CLAUDE_DIR"; }
     fi
 
     info "Importing from ${C_CYAN}${remote}${C_RESET} ${C_DIM}(${kind})${C_RESET}"
     sync_preview "$tree" "$prune"
+    sync_report_spared "To take theirs, move yours away and import again."
 
     if [ -z "$yes" ]; then
         if [ -t 0 ]; then
@@ -5981,14 +6594,16 @@ cmd_sync_import() {
     fi
 
     sync_lock_or_die
+    SYNC_PREVIEW_DIR="$tmp"    # removed however this ends
     sync_recover
-    sync_backup_claude
-    printf 'import\n%s\n' "$SYNC_LAST_BACKUP" > "$SYNC_CRITICAL_FILE"
+    sync_snapshot
+    sync_check_settings "$tree"
+    SYNC_MARKER=$(printf 'import\n%s' "$SYNC_LAST_BACKUP")
     SYNC_FOREIGN=1
     sync_apply "$tree" "$prune"
     sync_reattach_ccs_hooks
     if [ -n "$with_ccs" ]; then
-        sync_merge_ccs_config "$tree" foreign
+        sync_merge_ccs_config "$tree" foreign "$prune"
     fi
     rm -f "$SYNC_CRITICAL_FILE"
     rm -rf "$tmp"
@@ -6007,7 +6622,8 @@ cmd_sync_import() {
         if [ "$(sync_git rev-parse HEAD 2>/dev/null)" = "$head" ]; then
             sync_mark local
             sync_mark pushed
-            sync_remember_held
+            SYNC_MERGES=""
+            sync_remember_leftovers ""
             sync_write_state
         else
             warn "$remote changed during the import — run 'ccs sync pull' to get the rest"
@@ -6062,13 +6678,13 @@ cmd_sync_status() {
             return 0
         fi
         trap 'sync_unlock' EXIT
-        sync_rewind
+        sync_rewind || die "could not read $SYNC_DIR"
         if sync_stage; then
             if [ -n "$SYNC_IGNORED" ]; then
                 printf '  %sIgnored:%s    left out, because a .gitignore excludes it\n' "${C_BOLD}" "${C_RESET}"
                 sync_print_list "$SYNC_IGNORED"
             fi
-            sync_add
+            { sync_add && sync_drop_unedited look; } || die "could not read $SYNC_DIR"
             pending=$(sync_git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
             if [ "${pending:-0}" -gt 0 ]; then
                 printf '  %sPending:%s    %s file(s) differ from the remote\n' \
@@ -6181,14 +6797,15 @@ sync_auto_once() {
     sync_recover
     sync_git reset --hard --quiet HEAD >/dev/null 2>&1 || true
     sync_git clean -fdxq >/dev/null 2>&1 || true
-    sync_rewind ask
+    # Each step says so when it fails: called under ||, this runs without set -e
+    sync_rewind ask || return 1
     sync_stage || return 0
     sync_record_ignored
     sync_scan_secrets "$SYNC_DIR" 2>/dev/null || return 3
-    sync_add
-    sync_drop_unedited
+    sync_add || return 1
+    sync_drop_unedited || return 1
     if [ -n "$(sync_git status --porcelain)" ]; then
-        sync_git commit -q -m "ccs sync from $(uname -n 2>/dev/null || printf 'unknown')"
+        sync_git commit -q -m "ccs sync from $(uname -n 2>/dev/null || printf 'unknown')" || return 1
     fi
     sync_mark local
     before=$(sync_git rev-parse HEAD 2>/dev/null || printf '-')
@@ -6217,7 +6834,7 @@ sync_run_bounded() {
     # cost the user files: once the run has started rewriting ~/.claude, the
     # only safe thing is to let it finish, up to a much larger ceiling.
     hardmax=$((max * 12))
-    ( "$@" ) >/dev/null 2>&1 &
+    ( trap 'sync_clean' EXIT; "$@" ) >/dev/null 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         ticks=$((ticks + 1))
@@ -6268,7 +6885,11 @@ sync_auto_launch() {
     if [ "$(cat "$SYNC_EXPOSED_FILE" 2>/dev/null)" != "$exposed" ]; then sync_report_exposed; fi
     case "$rc" in
         0) ;;
-        4) warn "config sync skipped — this machine never synced: run 'ccs sync pull' to take the backup, or 'ccs sync push' to replace it" ;;
+        4) if sync_has HEAD; then
+               warn "config sync skipped — this machine never synced: run 'ccs sync pull' to take the backup, or 'ccs sync push' to replace it"
+           else
+               warn "config sync skipped — nothing was ever backed up from here: run 'ccs sync push' once first"
+           fi ;;
         3) warn "config sync skipped — credentials spotted in your Claude Code config (see 'ccs sync push')" ;;
         124)
             warn "config sync timed out after ${SYNC_TIMEOUT}s — launching anyway"

@@ -2860,9 +2860,11 @@ assert_eq "SessionStart is hooked" "1" "$(jq '.hooks.SessionStart | length' "$SE
 assert_eq "SessionEnd is hooked" "1" "$(jq '.hooks.SessionEnd | length' "$SETTINGS")"
 assert_eq "notify's Notification hook is untouched" "1" "$(jq '.hooks.Notification | length' "$SETTINGS")"
 # The hook has to run silently — Claude Code reads hook stdout
+"$CCS" sync push >/dev/null 2>&1
+printf 'since then\n' > "$CLAUDE_HOME/commands/since.md"
 out=$(printf '{}' | "$TEST_CONFIG_DIR/.claude-provider/hooks/sync-push.sh" 2>&1)
 assert_eq "the SessionEnd hook prints nothing" "" "$out"
-assert_contains "and actually pushed" "./CLAUDE.md" "$(remote_files)"
+assert_contains "and actually pushed" "./commands/since.md" "$(remote_files)"
 set_key _sync remote "file://$TEST_CONFIG_DIR/gone.git"
 out=$(printf '{}' | "$TEST_CONFIG_DIR/.claude-provider/hooks/sync-pull.sh" 2>&1)
 assert_eq "a hook against a dead remote stays silent" "" "$out"
@@ -2902,13 +2904,15 @@ SHIM_DIR=$(mktemp -d)
 printf '#!/bin/sh\necho CLAUDE_RAN\n' > "$SHIM_DIR/claude"
 chmod +x "$SHIM_DIR/claude"
 sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+printf 'since then\n' > "$CLAUDE_HOME/commands/since.md"
 "$CCS" sync auto on >/dev/null 2>&1
 set_all_keys "test-key-123"
 "$CCS" use zai >/dev/null 2>&1
 out=$(PATH="$SHIM_DIR:$PATH" "$CCS" launch 2>&1)
 assert_contains "a working auto sync still launches claude" "CLAUDE_RAN" "$out"
 files=$(remote_files)
-assert_contains "and the launch pushed the config" "./CLAUDE.md" "$files"
+assert_contains "and the launch pushed the config" "./commands/since.md" "$files"
 # Now point at a remote that cannot answer
 set_key _sync remote "file://$TEST_CONFIG_DIR/gone.git"
 out=$(PATH="$SHIM_DIR:$PATH" "$CCS" launch 2>&1)
@@ -4638,7 +4642,7 @@ for kind in repo gist; do
     teardown
 done
 
-# What cannot be read is in no snapshot, and a dead link has no content
+# What cannot be read is in no snapshot, so nothing is restored. A dead link has no content
 sync_setup
 make_claude_home
 sync_init_repo
@@ -4646,9 +4650,9 @@ sync_init_repo
 if [ "$(id -u)" -ne 0 ]; then
     printf 'mine\n' > "$CLAUDE_HOME/skills/demo/locked"
     chmod 000 "$CLAUDE_HOME/skills/demo/locked"
-    "$CCS" sync pull >/dev/null 2>&1
+    assert_exit "a pull stops at a file it could not save" "1" "$CCS" sync pull
     chmod 600 "$CLAUDE_HOME/skills/demo/locked" 2>/dev/null || true
-    assert_eq "a pull does not delete a file it could not save" "mine" "$(cat "$CLAUDE_HOME/skills/demo/locked" 2>/dev/null)"
+    assert_eq "and does not delete it" "mine" "$(cat "$CLAUDE_HOME/skills/demo/locked" 2>/dev/null)"
 fi
 ln -s /nowhere/at/all "$CLAUDE_HOME/commands/dead"
 "$CCS" sync pull >/dev/null 2>&1
@@ -4751,6 +4755,369 @@ assert_not_contains "and none is printed" "k7" "$out"
 rm "$CLAUDE_HOME/skills/demo/real.md"
 assert_exit "the examples alone are pushed" "0" "$CCS" sync push
 teardown
+
+# -- What cannot be read, copied or written stops a sync before it changes anything --
+printf '\033[1m[sync: a file that cannot be read or copied]\033[0m\n'
+# Every file of ~/.claude and of what ccs keeps beside it, with its content
+sync_state_of() {
+    ( cd "$1" && find .claude .claude-provider ! -type d -exec cksum {} + 2>/dev/null | sort -k 3 )
+}
+# <dir>/<tool>, which fails when its arguments and folder match a pattern
+failing_tool() {
+    mkdir -p "$1"
+    # shellcheck disable=SC2016  # expanded by the shim
+    printf '#!/bin/sh\ncase "$*:$PWD" in %s) exit 1 ;; esac\nexec "%s" "$@"\n' "$3" "$(command -v "$2")" > "$1/$2"
+    chmod +x "$1/$2"
+}
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    printf 'v1\n' > "$CLAUDE_HOME/commands/report.md"
+    "$CCS" sync push >/dev/null 2>&1
+    REMOTE="$TEST_CONFIG_DIR/remote.git"
+    if [ "$kind" = gist ]; then REPORT="commands%2Freport.md"; else REPORT="commands/report.md"; fi
+    if [ "$(id -u)" -ne 0 ]; then
+        printf 'v2\n' > "$CLAUDE_HOME/commands/report.md"
+        printf 'other\n' > "$CLAUDE_HOME/commands/other.md"
+        chmod 000 "$CLAUDE_HOME/commands/report.md"
+        rc=0; out=$("$CCS" sync push 2>&1) || rc=$?
+        assert_eq "$kind: a push with an unreadable file fails" "1" "$rc"
+        assert_contains "$kind: naming it" "commands/report.md" "$out"
+        assert_eq "$kind: the remote keeps its copy" "v1" "$(git -C "$REMOTE" show "HEAD:$REPORT" 2>/dev/null)"
+        assert_eq "$kind: and gets nothing else" "1" "$(git -C "$REMOTE" rev-list --count HEAD)"
+        rc=0; out=$("$CCS" sync pull 2>&1) || rc=$?
+        assert_eq "$kind: so does a pull" "1" "$rc"
+        assert_contains "$kind: naming it too" "commands/report.md" "$out"
+        assert_eq "$kind: with nothing restored" "other" "$(cat "$CLAUDE_HOME/commands/other.md" 2>/dev/null)"
+        chmod 600 "$CLAUDE_HOME/commands/report.md"
+        assert_eq "$kind: nor the file replaced" "v2" "$(cat "$CLAUDE_HOME/commands/report.md")"
+        for f in commands skills/demo; do
+            chmod 000 "$CLAUDE_HOME/$f"
+            rc=0; out=$("$CCS" sync push 2>&1) || rc=$?
+            chmod 700 "$CLAUDE_HOME/$f"
+            assert_eq "$kind: a closed folder ($f) stops a push as well" "1" "$rc"
+            assert_contains "$kind: and is named" "        $f" "$out"
+        done
+        # What git ignores is not backed up, so it stops nothing
+        printf 'report.md\n' > "$CLAUDE_HOME/commands/.gitignore"
+        chmod 000 "$CLAUDE_HOME/commands/report.md"
+        assert_exit "$kind: an ignored file stops no push" "0" "$CCS" sync push
+        assert_exit "$kind: and no pull" "0" "$CCS" sync pull
+        chmod 600 "$CLAUDE_HOME/commands/report.md" 2>/dev/null || true
+        assert_eq "$kind: which leaves it" "v2" "$(cat "$CLAUDE_HOME/commands/report.md" 2>/dev/null)"
+        rm -f "$CLAUDE_HOME/commands/.gitignore"
+    fi
+    # The copy that fails may be the one out of the backup
+    printf 'v3\n' > "$CLAUDE_HOME/commands/report.md"
+    assert_exit "$kind: a push after all that" "0" "$CCS" sync push
+    printf 'edited\n' > "$CLAUDE_HOME/CLAUDE.md"
+    before=$(sync_state_of "$TEST_CONFIG_DIR" | grep ' \.claude/')
+    failing_tool "$TEST_CONFIG_DIR/nocp" cp "*/sync/*$REPORT*"
+    rc=0; out=$(PATH="$TEST_CONFIG_DIR/nocp:$PATH" "$CCS" sync pull 2>&1) || rc=$?
+    assert_eq "$kind: a pull that cannot copy a file fails" "1" "$rc"
+    assert_contains "$kind: naming the file" "report.md" "$out"
+    assert_eq "$kind: and changes nothing" "$before" "$(sync_state_of "$TEST_CONFIG_DIR" | grep ' \.claude/')"
+    # Or the last one, into ~/.claude, on a full disk for one
+    failing_tool "$TEST_CONFIG_DIR/notar" tar "-xf*/.claude"
+    rc=0; out=$(PATH="$TEST_CONFIG_DIR/notar:$PATH" "$CCS" sync pull 2>&1) || rc=$?
+    assert_eq "$kind: a pull that cannot write ~/.claude fails" "1" "$rc"
+    assert_contains "$kind: saying what it did" "put back as it was" "$out"
+    assert_eq "$kind: which is true" "$before" "$(sync_state_of "$TEST_CONFIG_DIR" | grep ' \.claude/')"
+    assert_exit "$kind: the next push publishes the edit" "0" "$CCS" sync push
+    assert_eq "$kind: and not the state in between" "edited" "$(git -C "$REMOTE" show HEAD:CLAUDE.md)"
+    assert_eq "$kind: with all the files" "v3" "$(git -C "$REMOTE" show "HEAD:$REPORT" 2>/dev/null)"
+    teardown
+done
+# A settings.json that is not JSON would be published, or restored, as it is
+if command -v jq >/dev/null 2>&1; then
+    sync_setup
+    make_claude_home
+    sync_init_repo
+    "$CCS" sync push >/dev/null 2>&1
+    git clone -q "$SYNC_REMOTE_URL" "$TEST_CONFIG_DIR/by-hand" 2>/dev/null
+    printf '{"model":\n' > "$TEST_CONFIG_DIR/by-hand/settings.json"
+    ( cd "$TEST_CONFIG_DIR/by-hand" && git -c user.name=x -c user.email=x@x commit -qam broken && git push -q ) 2>/dev/null
+    rc=0; out=$("$CCS" sync pull 2>&1) || rc=$?
+    assert_eq "a backup whose settings.json is not JSON is not restored" "1" "$rc"
+    assert_contains "saying so" "not valid JSON" "$out"
+    assert_eq "and the one here stays" '{"model":"opus"}' "$(tr -d ' \n' < "$CLAUDE_HOME/settings.json")"
+    teardown
+fi
+
+# -- A preview writes nothing, whatever state it finds --
+printf '\033[1m[sync: a preview changes nothing]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+printf 'my edit\n' > "$CLAUDE_HOME/CLAUDE.md"
+printf 'mine\n' > "$CLAUDE_HOME/commands/new.md"
+before=$(sync_state_of "$TEST_CONFIG_DIR")
+"$CCS" sync push --dry-run >/dev/null 2>&1
+assert_eq "push --dry-run writes to no file" "$before" "$(sync_state_of "$TEST_CONFIG_DIR")"
+"$CCS" sync pull --dry-run >/dev/null 2>&1
+assert_eq "nor does pull --dry-run" "$before" "$(sync_state_of "$TEST_CONFIG_DIR")"
+"$CCS" sync pull --additive --dry-run >/dev/null 2>&1
+assert_eq "nor an additive one" "$before" "$(sync_state_of "$TEST_CONFIG_DIR")"
+# No snapshot can be made, so the pull ends before it starts
+: > "$TEST_CONFIG_DIR/.claude-provider/sync-backup"
+assert_exit "a pull that cannot save what is here fails" "1" "$CCS" sync pull
+rm "$TEST_CONFIG_DIR/.claude-provider/sync-backup"
+"$CCS" sync push --dry-run >/dev/null 2>&1 || true
+assert_eq "a push --dry-run after it keeps the edit" "my edit" "$(cat "$CLAUDE_HOME/CLAUDE.md")"
+assert_eq "and the new file" "mine" "$(cat "$CLAUDE_HOME/commands/new.md" 2>/dev/null)"
+"$CCS" sync push >/dev/null 2>&1 || true
+assert_eq "so does the push" "my edit" "$(cat "$CLAUDE_HOME/CLAUDE.md")"
+assert_eq "which publishes it" "my edit" "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:CLAUDE.md)"
+# A restore that was really cut short
+printf 'after the cut\n' > "$CLAUDE_HOME/CLAUDE.md"
+git -C "$TEST_CONFIG_DIR/.claude-provider/sync" rev-parse HEAD > "$TEST_CONFIG_DIR/.claude-provider/sync-critical"
+before=$(sync_state_of "$TEST_CONFIG_DIR")
+for c in push pull; do
+    rc=0; out=$("$CCS" sync "$c" --dry-run 2>&1) || rc=$?
+    assert_eq "$c --dry-run does not finish an interrupted restore" "$before" "$(sync_state_of "$TEST_CONFIG_DIR")"
+    assert_eq "$c --dry-run fails instead" "1" "$rc"
+    assert_contains "$c --dry-run says why" "interrupted" "$out"
+done
+teardown
+
+# -- Automatic sync waits for a first sync by hand, on an empty remote too --
+printf '\033[1m[sync: the first sync is made by hand]\033[0m\n'
+sync_setup
+make_claude_home
+mkdir "$TEST_CONFIG_DIR/bin"
+printf '#!/bin/sh\necho CLAUDE_RAN\n' > "$TEST_CONFIG_DIR/bin/claude"
+chmod +x "$TEST_CONFIG_DIR/bin/claude"
+sync_init_repo
+"$CCS" sync auto on >/dev/null 2>&1
+"$CCS" sync hooks on >/dev/null 2>&1
+out=$(PATH="$TEST_CONFIG_DIR/bin:$PATH" "$CCS" -p hi 2>&1)
+assert_contains "claude starts" "CLAUDE_RAN" "$out"
+assert_eq "the first launch publishes nothing" "" "$(remote_files)"
+assert_contains "and says what to run" "ccs sync push" "$out"
+printf '{}' | "$TEST_CONFIG_DIR/.claude-provider/hooks/sync-push.sh" >/dev/null 2>&1 || true
+assert_eq "nor does the end of a session" "" "$(remote_files)"
+"$CCS" sync push >/dev/null 2>&1
+printf 'edited\n' > "$CLAUDE_HOME/CLAUDE.md"
+PATH="$TEST_CONFIG_DIR/bin:$PATH" "$CCS" -p hi >/dev/null 2>&1
+assert_eq "after a push by hand a launch does" "edited" "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:CLAUDE.md)"
+teardown
+
+# -- A link that another machine deleted --
+printf '\033[1m[sync: a linked skill that another machine deleted]\033[0m\n'
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    mkdir -p "$TEST_CONFIG_DIR/checkout/live" "$TEST_CONFIG_DIR/checkout/own" "$TEST_CONFIG_DIR/bin" "$TEST_CONFIG_DIR/b"
+    printf '#!/bin/sh\n' > "$TEST_CONFIG_DIR/bin/claude"
+    chmod +x "$TEST_CONFIG_DIR/bin/claude"
+    printf 'v1\n' > "$TEST_CONFIG_DIR/checkout/live/SKILL.md"
+    ln -s "$TEST_CONFIG_DIR/checkout/live" "$CLAUDE_HOME/skills/live"
+    B="$TEST_CONFIG_DIR/b"
+    REMOTE="$TEST_CONFIG_DIR/remote.git"
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    "$CCS" sync push >/dev/null 2>&1
+    "$CCS" sync auto on >/dev/null 2>&1
+    HOME="$B" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+    HOME="$B" "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    HOME="$B" "$CCS" sync pull >/dev/null 2>&1
+    rm -rf "$B/.claude/skills/live"
+    HOME="$B" "$CCS" sync push >/dev/null 2>&1
+    assert_not_contains "$kind: B's deletion is published" "live" "$(remote_files)"
+    for n in first second; do
+        PATH="$TEST_CONFIG_DIR/bin:$PATH" "$CCS" -p hi >/dev/null 2>&1
+        assert_not_contains "$kind: the $n launch on A does not undo it" "live" "$(remote_files)"
+    done
+    assert_eq "$kind: A keeps its link" "v1" "$(cat "$CLAUDE_HOME/skills/live/SKILL.md" 2>/dev/null)"
+    assert_contains "$kind: status has nothing to push" "nothing to push" "$("$CCS" sync status 2>&1)"
+    out=$("$CCS" sync push 2>&1)
+    assert_not_contains "$kind: nor does a push by hand undo it" "live" "$(remote_files)"
+    assert_contains "$kind: which says what it leaves out" "skills/live/SKILL.md" "$out"
+    # An edit is a decision of A's, and so is a new link
+    printf 'v2\n' > "$TEST_CONFIG_DIR/checkout/live/SKILL.md"
+    printf 'own\n' > "$TEST_CONFIG_DIR/checkout/own/SKILL.md"
+    ln -s "$TEST_CONFIG_DIR/checkout/own" "$CLAUDE_HOME/skills/own"
+    PATH="$TEST_CONFIG_DIR/bin:$PATH" "$CCS" -p hi >/dev/null 2>&1
+    files=$(remote_files)
+    assert_contains "$kind: once edited it is published again" "live" "$files"
+    assert_contains "$kind: like a new one" "own" "$files"
+    teardown
+done
+
+# -- An additive pull adds, updates what was not edited, and keeps the rest --
+printf '\033[1m[sync: an additive pull keeps local edits]\033[0m\n'
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    printf 'top\n1\n2\n3\n4\n5\n6\nend\n' > "$CLAUDE_HOME/commands/both.md"
+    printf 'v1\n' > "$CLAUDE_HOME/commands/stale.md"
+    printf 'v1\n' > "$CLAUDE_HOME/commands/gone.md"
+    printf 'cache/\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+    B="$TEST_CONFIG_DIR/b"
+    REMOTE="$TEST_CONFIG_DIR/remote.git"
+    mkdir "$B"
+    [ "$kind" = repo ] && P="commands/" || P="commands%2F"
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    "$CCS" config set _sync include_ccs true >/dev/null 2>&1
+    "$CCS" config set zai haiku_model from-a >/dev/null 2>&1
+    "$CCS" config set zai opus_model from-a >/dev/null 2>&1
+    "$CCS" sync push >/dev/null 2>&1
+    HOME="$B" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+    HOME="$B" "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    HOME="$B" "$CCS" config set _sync include_ccs true >/dev/null 2>&1
+    HOME="$B" "$CCS" sync pull >/dev/null 2>&1
+    # A goes on
+    printf 'A\n' > "$CLAUDE_HOME/CLAUDE.md"
+    printf 'top A\n1\n2\n3\n4\n5\n6\nend\n' > "$CLAUDE_HOME/commands/both.md"
+    printf 'v2\n' > "$CLAUDE_HOME/commands/stale.md"
+    printf 'new\n' > "$CLAUDE_HOME/commands/new.md"
+    printf 'theirs\n' > "$CLAUDE_HOME/commands/same-name.md"
+    printf 'cache/\n*.log\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+    rm "$CLAUDE_HOME/commands/gone.md"
+    "$CCS" config set zai haiku_model from-a-2 >/dev/null 2>&1
+    "$CCS" config set zai opus_model from-a-2 >/dev/null 2>&1
+    "$CCS" sync push >/dev/null 2>&1
+    # So does B
+    printf 'B\n' > "$B/.claude/CLAUDE.md"
+    printf 'top\n1\n2\n3\n4\n5\n6\nend B\n' > "$B/.claude/commands/both.md"
+    printf 'mine\n' > "$B/.claude/commands/same-name.md"
+    printf 'mine\n' > "$B/.claude/commands/only-b.md"
+    printf 'cache/\n.env\n' > "$B/.claude/skills/demo/.gitignore"
+    printf 'mine\n' > "$B/.claude/skills/demo/.env"
+    HOME="$B" "$CCS" config set zai opus_model from-b >/dev/null 2>&1
+    out=$(HOME="$B" "$CCS" sync pull --additive --dry-run 2>&1)
+    assert_contains "$kind: the preview names what stays" "commands/both.md" "$out"
+    assert_not_contains "$kind: and not what is updated" "commands/stale.md" "$out"
+    rc=0; out=$(HOME="$B" "$CCS" sync pull --additive 2>&1) || rc=$?
+    assert_eq "$kind: the pull succeeds" "0" "$rc"
+    assert_eq "$kind: an edit made here stays" "B" "$(cat "$B/.claude/CLAUDE.md")"
+    assert_eq "$kind: also where only another line changed there" "end B" "$(tail -n 1 "$B/.claude/commands/both.md")"
+    assert_eq "$kind: and a new file under a name they use too" "mine" "$(cat "$B/.claude/commands/same-name.md")"
+    assert_eq "$kind: and one they do not have" "mine" "$(cat "$B/.claude/commands/only-b.md")"
+    assert_eq "$kind: what is missing here is added" "new" "$(cat "$B/.claude/commands/new.md" 2>/dev/null)"
+    assert_eq "$kind: what was not edited here is updated" "v2" "$(cat "$B/.claude/commands/stale.md")"
+    assert_eq "$kind: what they deleted is not deleted here" "v1" "$(cat "$B/.claude/commands/gone.md" 2>/dev/null)"
+    assert_eq "$kind: a rule file edited here stays too" "$(printf 'cache/\n.env')" "$(cat "$B/.claude/skills/demo/.gitignore")"
+    for f in CLAUDE.md commands/both.md commands/same-name.md skills/demo/.gitignore; do
+        assert_contains "$kind: the pull says that $f stays" "$f" "$out"
+    done
+    assert_eq "$kind: a provider value edited here stays" "from-b" "$(HOME="$B" "$CCS" config get zai opus_model)"
+    assert_eq "$kind: another one is updated" "from-a-2" "$(HOME="$B" "$CCS" config get zai haiku_model)"
+    # What B has left behind is no edit; what it edited is
+    assert_exit "$kind: a push follows" "0" env HOME="$B" "$CCS" sync push
+    assert_eq "$kind: it merges what can be merged" "$(printf 'top A\nend B')" \
+        "$(git -C "$REMOTE" show "HEAD:${P}both.md" | sed -n '1p;$p')"
+    assert_eq "$kind: publishes B's edit of the same line" "B" "$(git -C "$REMOTE" show HEAD:CLAUDE.md)"
+    assert_eq "$kind: and does not bring back what A deleted" "" "$(git -C "$REMOTE" ls-tree -r --name-only HEAD | grep gone || true)"
+    assert_eq "$kind: nor publish what B's rules exclude" "" "$(git -C "$REMOTE" log --all --name-only --format= | grep 'env$' || true)"
+    assert_exit "$kind: A pulls that" "0" "$CCS" sync pull
+    assert_eq "$kind: and has B's file" "mine" "$(cat "$CLAUDE_HOME/commands/only-b.md" 2>/dev/null)"
+    assert_eq "$kind: and both edits" "top Aend B" "$(sed -n '1p;$p' "$CLAUDE_HOME/commands/both.md" | tr -d '\n')"
+    teardown
+done
+# An import has no version to compare with: whatever is here stays
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+B="$TEST_CONFIG_DIR/b"
+mkdir -p "$B/.claude/commands"
+printf 'mine\n' > "$B/.claude/CLAUDE.md"
+out=$(HOME="$B" "$CCS" sync import "$SYNC_REMOTE_URL" --additive --yes 2>&1)
+assert_eq "an additive import keeps a file that is here" "mine" "$(cat "$B/.claude/CLAUDE.md")"
+assert_eq "and adds the others" "run it" "$(cat "$B/.claude/commands/go.md" 2>/dev/null)"
+assert_contains "and names what it left" "CLAUDE.md" "$out"
+teardown
+
+# -- With a machine that is still on ccs 1.17.2 --
+printf '\033[1m[sync: with ccs 1.17.2 on another machine]\033[0m\n'
+OLD_CCS="$STUB_DIR/ccs-1.17.2"
+if ! git -C "$(dirname "$CCS")" show 8cb83b3:ccs > "$OLD_CCS" 2>/dev/null; then
+    rm -f "$OLD_CCS"
+    if [ -n "${CI:-}" ]; then
+        assert_eq "the history has the script of 1.17.2 (fetch-depth: 0)" "yes" "no"
+    else
+        printf '  SKIP the history does not reach ccs 1.17.2\n'
+    fi
+else
+    chmod +x "$OLD_CCS"
+    for kind in repo gist; do
+        for first in "$OLD_CCS" "$CCS"; do
+            if [ "$first" = "$OLD_CCS" ]; then second="$CCS"; way="$kind, old to new"; else second="$OLD_CCS"; way="$kind, new to old"; fi
+            sync_setup
+            make_claude_home
+            mkdir -p "$TEST_CONFIG_DIR/checkout/live" "$TEST_CONFIG_DIR/b"
+            printf 'v1\n' > "$TEST_CONFIG_DIR/checkout/live/SKILL.md"
+            ln -s "$TEST_CONFIG_DIR/checkout/live" "$CLAUDE_HOME/skills/live"
+            printf 'odd\n' > "$CLAUDE_HOME/commands/é \"q\" 100%.md"
+            printf '{\n  "model": "opus"\n}\n' > "$CLAUDE_HOME/settings.json"    # as jq writes it
+            B="$TEST_CONFIG_DIR/b"
+            sync_init_repo
+            "$first" config set _sync kind "$kind" >/dev/null 2>&1
+            "$first" config set _sync include_ccs true >/dev/null 2>&1
+            printf '\n[mine] # a remark\nname=Mine\nbase_url=https://mine.example/v1\nopus_model=m1\n' >> "$TEST_CONFIG_DIR/.claude-provider/config"
+            assert_exit "$way: the push succeeds" "0" "$first" sync push
+            HOME="$B" "$second" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+            HOME="$B" "$second" config set _sync kind "$kind" >/dev/null 2>&1
+            HOME="$B" "$second" config set _sync include_ccs true >/dev/null 2>&1
+            assert_exit "$way: so does the pull" "0" env HOME="$B" "$second" sync pull
+            # The tar of macOS writes the accent another way, which is the same file there
+            files_of() { ( cd "$1/.claude" && for f in CLAUDE.md settings.json skills commands; do find -L "$f" -type f ! -name '*100%.md' -exec cksum {} +; done | sort -k 3 ); }
+            assert_eq "$way: a name with an accent, quotes and a percent sign arrives" "odd" "$(cat "$B/.claude/commands/é \"q\" 100%.md" 2>/dev/null)"
+            assert_eq "$way: every file arrives" "$(files_of "$TEST_CONFIG_DIR")" "$(files_of "$B")"
+            assert_eq "$way: and the provider" "m1" "$(HOME="$B" "$second" config get mine opus_model)"
+            # The answer, with an edit, a new file and a deletion
+            printf 'from B\n' > "$B/.claude/CLAUDE.md"
+            printf 'new\n' > "$B/.claude/commands/new.md"
+            rm "$B/.claude/commands/go.md"
+            printf 'only here\n' > "$CLAUDE_HOME/commands/a.md"
+            assert_exit "$way: the other one answers" "0" env HOME="$B" "$second" sync push
+            assert_exit "$way: the first one pushes on top" "0" "$first" sync push
+            assert_exit "$way: and pulls" "0" "$first" sync pull
+            assert_eq "$way: the edit is there" "from B" "$(cat "$CLAUDE_HOME/CLAUDE.md")"
+            assert_eq "$way: the new file" "new" "$(cat "$CLAUDE_HOME/commands/new.md" 2>/dev/null)"
+            assert_eq "$way: the deletion" "false" "$([ -e "$CLAUDE_HOME/commands/go.md" ] && echo true || echo false)"
+            assert_eq "$way: its own file" "only here" "$(cat "$CLAUDE_HOME/commands/a.md" 2>/dev/null)"
+            assert_eq "$way: and its link" "true" "$([ -L "$CLAUDE_HOME/skills/live" ] && echo true || echo false)"
+            assert_exit "$way: the other one pulls again" "0" env HOME="$B" "$second" sync pull
+            assert_eq "$way: and both are the same" "$(files_of "$TEST_CONFIG_DIR")" "$(files_of "$B")"
+            # The first machine changes ccs, on the working copy of the other version
+            printf 'after the change\n' > "$CLAUDE_HOME/commands/after.md"
+            assert_exit "$way: the same machine goes on with the other version" "0" "$second" sync push
+            files=$(remote_files)
+            assert_contains "$way: with its new file" "after.md" "$files"
+            assert_contains "$way: and all the others" "demo" "$files"
+            teardown
+        done
+        # B deleted a linked skill, A pulled that with 1.17.2, then updates ccs
+        sync_setup
+        make_claude_home
+        mkdir -p "$TEST_CONFIG_DIR/checkout/live" "$TEST_CONFIG_DIR/checkout/never" "$TEST_CONFIG_DIR/b"
+        printf 'v1\n' > "$TEST_CONFIG_DIR/checkout/live/SKILL.md"
+        ln -s "$TEST_CONFIG_DIR/checkout/live" "$CLAUDE_HOME/skills/live"
+        B="$TEST_CONFIG_DIR/b"
+        sync_init_repo
+        "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+        "$OLD_CCS" sync push >/dev/null 2>&1
+        HOME="$B" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+        HOME="$B" "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+        HOME="$B" "$CCS" sync pull >/dev/null 2>&1
+        rm -rf "$B/.claude/skills/live"
+        HOME="$B" "$CCS" sync push >/dev/null 2>&1
+        "$OLD_CCS" sync pull >/dev/null 2>&1
+        assert_exit "$kind: a push after the update" "0" "$CCS" sync push
+        assert_not_contains "$kind: does not bring back what B deleted" "live" "$(remote_files)"
+        printf 'never\n' > "$TEST_CONFIG_DIR/checkout/never/SKILL.md"
+        ln -s "$TEST_CONFIG_DIR/checkout/never" "$CLAUDE_HOME/skills/never"
+        "$CCS" sync push >/dev/null 2>&1
+        assert_contains "$kind: and publishes a new link" "never" "$(remote_files)"
+        teardown
+    done
+fi
 
 # -- Two invariants, on random histories --
 # Nothing that git excludes at the time of a push reaches any commit of the

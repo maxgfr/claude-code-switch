@@ -488,14 +488,17 @@ config.
   down. `sync_rewind` goes back to the last published commit (`sync_published`) and what is here now is
   staged over it. `refs/ccs/sent` tells a push that was refused from one whose answer was lost: made
   again, that one conflicted with itself. `sync_unwind` keeps those edits for a pull to merge
-- **A new machine is not a newer version.** `sync_never_synced` (remote has commits, no
-  `sync-state` here) stops the automatic paths: the first launch with `auto on` used to publish a
+- **A new machine is not a newer version.** `sync_never_synced` (no `sync-state` here) stops the automatic
+  paths, on an empty remote too: publishing a config for the first time is a decision. The first launch with `auto on` used to publish a
   bare `~/.claude` as the deletion of everything. The explicit `sync push` still replaces the remote.
   `sync_clone` drops `sync-state` for the same reason: a new clone is in step with nothing here
 - **Linked paths and the ccs config can be older than `HEAD`**, since an automatic restore leaves them
-  alone. `refs/ccs/held` is the tree of `~/.claude` right after a restore, and `sync_drop_unedited`
-  (automatic paths only) takes `HEAD`'s version of those that still match it. Without it the next
-  launch pushed the older version over the other machine's edit
+  alone, and so can what an additive one spares. `refs/ccs/leftovers` is a tree of just those
+  (`sync_remember_leftovers`), and `sync_drop_unedited` finds the ones that still match it. Where
+  `HEAD` has another version the automatic paths take that; without it the next launch pushed the older
+  version over the other machine's edit. Where `HEAD` has none, another machine deleted it: no push
+  brings it back, an explicit one names it. A leftover that was edited leaves the tree. The first run
+  after 1.17.2 builds it from `refs/ccs/held`, a tree of everything, minus what was never on the remote
 - **The SessionStart hook runs `sync pull` with `CCS_SYNC_BATCH=1`, which means `sync_auto_once`.** A
   plain mirror there threw away every edit made since the last push. Decided in `cmd_sync_pull`,
   not in the generated script, so hooks installed by an older ccs are fixed too
@@ -518,8 +521,16 @@ config.
 - **A remote names paths, not just files.** In gist mode `%2F` decodes to `/`, so an entry called
   `..%2F..%2F.bashrc` used to walk out of the staging tree and write there — before `sync import`
   had even asked. `sync_path_is_contained` refuses any decoded name that is absolute or contains a
-  `..` component, and `sync_materialize` applies it to every listed file. The unflatten loop also
-  tolerates a failing entry instead of abandoning the rest of the restore
+  `..` component, and `sync_materialize` applies it to every listed file
+- **What cannot be read, copied or parsed stops the sync before anything is pruned, overwritten or
+  pushed**, names the file and exits non-zero. A file missing from a staged tree is a deletion to
+  publish, and one missing from a restored tree a deletion to make: `sync_copy_tree`, `sync_stage`
+  (`sync_unread`, `sync_closed`), `sync_materialize` and `sync_backup_claude` all compare what they
+  copied with what is there. Ignored files are exempt, since nothing is done to them. Check every step
+  by hand: `set -e` is off in a function called under `||` or `if`, which is how the automatic paths
+  call theirs
+- **A preview works on a copy** (`sync_preview_only`): `push --dry-run` finished an interrupted
+  restore over the edits made since. On such a restore it stops instead
 - **`git ls-files` must be asked for real names.** `core.quotePath` is on by default, so a path
   with any non-ASCII byte comes back as `"skills/caf\303\251/SKILL.md"`. `cp` then missed a file
   that was really there, the pull dropped it and the next push deleted it from the remote as well.
@@ -528,13 +539,21 @@ config.
 - **`sync_add`, never a bare `git add -A`.** Global rules also apply to the names of the working copy,
   and `/*.md` matches each flattened file of a gist: skipped without a word, then deleted by the next
   pull. It adds what `sync_stage` left without the global rules, and stops if anything is missing
-- Mirror is the default (`prune=true`); `--additive` / `prune=false` only ever adds. `sync_apply`
+- Mirror is the default (`prune=true`); `--additive` / `prune=false` deletes nothing and overwrites no
+  edit. `sync_spare_edits` takes from the incoming tree what was edited here since the last sync
+  (`sync_compare`: `~/.claude`, `HEAD` and `refs/ccs/local`), and updates the rest: a machine with
+  `prune=false` that never got an update would publish its old versions. Where both changed a file and
+  git can merge them, `sync_mark_merges` moves `refs/ccs/local` and `refs/ccs/pushed` to a commit that
+  has the version the edit started from, so that the next push merges. `sync_apply`
   is the **only** function that writes into `~/.claude`, and `sync_backup_claude` always runs first
 - `sync_stage` returns 1 (not `die`) when `~/.claude` has nothing to back up, so `sync status`
   works on a fresh machine
-- **The budget must not cost files.** `sync_apply` removes an allow-listed path before extracting
-  it, so a watchdog `TERM` landing in that window deletes part of `~/.claude` and nothing puts it
-  back — on an ordinary launch, reported only as "config sync timed out". `sync_restore` writes
+- **The budget must not cost files.** `sync_apply` moves an allow-listed path away before extracting
+  it, so a watchdog `TERM` landing in that window leaves `~/.claude` without it, on an ordinary
+  launch, reported only as "config sync timed out". A step that fails puts everything back
+  (`sync_undo`). The marker is written only when all that can fail before the first change is done:
+  an earlier one made the next sync finish a restore that had not begun, over the edits made since.
+  Before that it says `snapshot`, which only asks the watchdog to wait. `sync_apply` writes
   the commit it restores to `$SYNC_CRITICAL_FILE` for the duration of the rewrite and
   `sync_run_bounded` waits rather than kills while it exists, up to a ceiling twelve times the
   budget. A marker left by a run that was killed anyway makes the next sync finish that restore
@@ -546,9 +565,11 @@ config.
   the next push published the file, or the next pull deleted it. Three-way with `git merge-file
   --union`, base `refs/ccs/pushed`, so a rule that another machine removed stays removed, and
   `sync_warn_unignored` names what it uncovers. An import has no common base
-- **What the snapshot could not read is held** (`sync_not_saved`): deleted, it would be nowhere
-- The marker of a restore also has its mode and whether the ccs config was to be merged, lines 3 and
-  4: finished as a mirror, an additive pull deleted what it had been asked to keep
+- **What the snapshot could not read stops the restore**: deleted, it would be nowhere. An ignored
+  file is held instead (`SYNC_UNSAVED`)
+- The marker of a restore also has its mode, whether the ccs config was to be merged and what
+  `~/.claude` was in step with, lines 3 to 5: finished as a mirror, an additive pull deleted what it
+  had been asked to keep
 - **What a restore sets aside is in `~/.claude/.ccs-restore`, with its list.** Links, `.git` folders
   and ignored files used to wait in a `mktemp -d` that nothing knew about after a kill. The list is
   written before the first move and followed by the next `sync_apply`: the `.gitignore` that would
@@ -577,6 +598,8 @@ config.
   gh-absent and gh-failing branches. Both `--dry-run` previews and the diverged/unreachable remote
   paths are covered the same way. ccs writes its own git identity into the working copy (`sync_git_identity`), which is
   what makes it pass on a CI runner with no global git config
+  - `[sync: with ccs 1.17.2 on another machine]` takes that script from the git history and syncs with
+    it in both directions, hence `fetch-depth: 0` in CI. A clone without it skips the section, CI fails
 
 ## Doctor (`ccs doctor`)
 

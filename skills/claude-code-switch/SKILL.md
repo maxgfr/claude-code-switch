@@ -156,7 +156,12 @@ The default scope excludes transcripts and history. Review the dry run and inclu
   restore snapshots `~/.claude` into `~/.claude-provider/sync-backup/` first.
 - `ccs sync auto on` syncs on each `ccs` launch, `ccs sync hooks on` at every
   session start and end. Both push local edits and rewrite `~/.claude` only when
-  another machine pushed. On a new machine run `ccs sync pull` once first.
+  another machine pushed. They do nothing until one `ccs sync pull` or
+  `ccs sync push` was made by hand, on an empty remote too.
+- `ccs sync pull --additive` deletes nothing and keeps local edits; it names the
+  files it left although the remote has another version.
+- A push or pull that names an unreadable file, or a `settings.json` that is not
+  valid JSON, changed nothing. Report it: do not delete or empty the file.
 - Files excluded by a `.gitignore` stay on the machine: `sync push`, `sync status`
   and `doctor` list them. Report a warning about ignored files already published:
   their secrets need changing. Never un-ignore a file without the user.

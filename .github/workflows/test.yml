@@ -17,8 +17,11 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      # The whole history: the sync tests run the script of 1.17.2 from it
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       # SC3043 (`local` in POSIX sh) is a documented convention — see AGENTS.md
       - name: Shellcheck
