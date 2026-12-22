@@ -3924,6 +3924,11 @@ out=$("$CCS" sync push 2>&1 || true)
 assert_contains "a refused push names the file and line" "CLAUDE.md:2" "$out"
 assert_not_contains "but does not print the secret" "abcdefghijklmnop" "$out"
 assert_contains "an OAuth token is caught as well" "CLAUDE.md:3" "$out"
+printf 'key: sk-0123456789abcdef0123456789abcdef\nhf_abcdefghijklmnopqrstuvwxyzABCDEFGH\ntask-0123456789abcdef0123456789abcdef\n' > "$CLAUDE_HOME/CLAUDE.md"
+out=$("$CCS" sync push 2>&1 || true)
+assert_contains "a DeepSeek-style key is caught" "CLAUDE.md:1" "$out"
+assert_contains "and a HuggingFace token" "CLAUDE.md:2" "$out"
+assert_not_contains "but not a task id" "CLAUDE.md:3" "$out"
 teardown
 
 # A password in a connection string has no shape of its own, only its place

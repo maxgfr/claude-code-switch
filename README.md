@@ -874,7 +874,7 @@ version and says so — but **the history of the gist or repo keeps it**. Change
 and to erase it delete that remote and `ccs sync init` a new one.
 
 A **secret scan** runs before every push and refuses to publish anything shaped like a credential
-(`sk-ant-…`, GitHub, GitLab, Slack, npm, Google and AWS tokens, private key blocks, an `apiKey`
+(`sk-ant-…` and other `sk-…` keys, GitHub, GitLab, HuggingFace, Slack, npm, Google and AWS tokens, private key blocks, an `apiKey`
 field, a URL with a password such as `postgres://app:…@db.internal`). Variables, placeholders and local
 or `example.com` addresses pass. It names the file and line, not the secret. `--force` overrides it.
 
