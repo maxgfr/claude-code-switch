@@ -4038,6 +4038,26 @@ for kind in repo gist; do
     teardown
 done
 
+# Deleted from the remote since, by a push of its own: only an earlier commit has it
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    printf 'TOKEN=abc\n' > "$CLAUDE_HOME/skills/demo/.env"
+    "$CCS" sync push >/dev/null 2>&1
+    rm "$CLAUDE_HOME/skills/demo/.env"
+    "$CCS" sync push >/dev/null 2>&1
+    printf '.env\nlogs/\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+    printf 'TOKEN=abc\n' > "$CLAUDE_HOME/skills/demo/.env"
+    mkdir "$CLAUDE_HOME/skills/demo/logs"
+    printf 'x\n' > "$CLAUDE_HOME/skills/demo/logs/run.txt"
+    out=$("$CCS" sync push 2>&1)
+    assert_contains "$kind: an ignored file in an earlier commit is reported" "published by an earlier sync" "$out"
+    assert_eq "$kind: that one only" "skills/demo/.env" "$(cat "$TEST_CONFIG_DIR/.claude-provider/sync-exposed" 2>/dev/null)"
+    teardown
+done
+
 # The scan reads what gets committed: all of it, binary-looking files included
 printf '\033[1m[regression: the secret scan covers the commit]\033[0m\n'
 sync_setup

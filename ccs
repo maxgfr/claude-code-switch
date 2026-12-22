@@ -4631,14 +4631,25 @@ sync_print_list() {
     [ "$n" -le 10 ] || printf '        and %s more\n' "$((n - 10))"
 }
 
-# Ignored files that the remote has all the same, pushed by an older ccs or
+# Ignored files that any commit of the remote has, pushed by an older ccs or
 # before the rule existed. The next commit removes them, the history does not.
+# The commits are all here, so this asks nothing of the network; those that were
+# searched already are skipped while the list of ignored files is the same.
 sync_find_exposed() {
     local ref
     [ -n "$SYNC_IGNORED" ] || return 0
-    for ref in HEAD "origin/$(sync_branch)"; do
-        sync_git -c core.quotePath=false ls-tree -r --name-only "$ref" 2>/dev/null || true
-    done | if [ "$SYNC_KIND" = "gist" ]; then sed 's/%2F/\//g; s/%25/%/g'; else cat; fi \
+    set --
+    for ref in HEAD "refs/remotes/origin/$(sync_branch)"; do
+        if sync_git rev-parse --verify -q "$ref" >/dev/null 2>&1; then set -- "$@" "$ref"; fi
+    done
+    [ $# -gt 0 ] || return 0
+    if [ "$(cat "$SYNC_LEFT_OUT_FILE" 2>/dev/null)" = "$SYNC_IGNORED" ] \
+        && sync_git rev-parse --verify -q refs/ccs/searched >/dev/null 2>&1; then
+        set -- "$@" ^refs/ccs/searched
+    fi
+    sync_git rev-list "$@" 2>/dev/null \
+        | sync_git -c core.quotePath=false diff-tree --stdin --root -r --no-renames --no-commit-id --name-only 2>/dev/null \
+        | if [ "$SYNC_KIND" = "gist" ]; then sed 's/%2F/\//g; s/%25/%/g'; else cat; fi \
         | CCS_IGNORED="$SYNC_IGNORED" CCS_KEPT="$SYNC_KEPT" awk '
             BEGIN {
                 n = split(ENVIRON["CCS_IGNORED"], top, "\n")
@@ -4655,12 +4666,14 @@ sync_find_exposed() {
 # Leave a trace of what was left out, for every path that is about to push
 sync_record_ignored() {
     local exposed
+    exposed=$(sync_find_exposed)
     printf '%s' "$SYNC_IGNORED" > "$SYNC_LEFT_OUT_FILE"
     printf '%s' "$SYNC_KEPT" > "$SYNC_KEPT_FILE"
-    exposed=$(sync_find_exposed)
-    [ -n "$exposed" ] || return 0
-    exposed=$( { cat "$SYNC_EXPOSED_FILE" 2>/dev/null || true; printf '%s\n' "$exposed"; } | LC_ALL=C sort -u)
-    printf '%s\n' "$exposed" > "$SYNC_EXPOSED_FILE"
+    if [ -n "$exposed" ]; then
+        exposed=$( { cat "$SYNC_EXPOSED_FILE" 2>/dev/null || true; printf '%s\n' "$exposed"; } | LC_ALL=C sort -u)
+        printf '%s\n' "$exposed" > "$SYNC_EXPOSED_FILE"
+    fi
+    sync_mark searched
 }
 
 sync_report_ignored() {

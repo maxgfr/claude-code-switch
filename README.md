@@ -873,7 +873,7 @@ When your global rules exclude `CLAUDE.md`, `settings.json` or a whole folder su
 ccs does not publish it from this machine and does not delete it either: the remote and your other
 machines keep the version they have, and the push says which rule file to change.
 
-If an earlier sync had already published an ignored file, the next push removes it from the current
+If any earlier sync had published an ignored file, the next push removes it from the current
 version and says so — but **the history of the gist or repo keeps it**. Change every secret in it,
 and to erase it delete that remote and `ccs sync init` a new one.
 

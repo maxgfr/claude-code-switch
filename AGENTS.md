@@ -428,8 +428,8 @@ config.
   machine. `sync_keep_top_level` puts `HEAD`'s version back in the staged tree, and the push, `sync
   status` and `doctor` say why the file is not synced
 - **The automatic paths print nothing, so they leave files**: `sync-left-out` (the last list),
-  `sync-kept` (its top-level entries, above) and `sync-exposed` (ignored files the remote's history
-  holds), read by `sync status` and `doctor`. `sync init` clears them
+  `sync-kept` (its top-level entries, above) and `sync-exposed` (ignored files that any commit of the
+  remote holds; `refs/ccs/searched` is how far the search went), read by `sync status` and `doctor`. `sync init` clears them
 - **One snapshot directory per restore.** `sync_backup_claude` stamps to the second and used to
   reuse the directory for two restores in the same second; the second extraction met the first
   one's files and tar's failure ended ccs mid-restore under `set -e`. It now suffixes `-2`, `-3`…
