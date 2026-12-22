@@ -84,7 +84,8 @@ SYNC_STATE_FILE="${CONFIG_DIR}/sync-state"
 # refuses to kill the run while it does.
 SYNC_CRITICAL_FILE="${CONFIG_DIR}/sync-critical"
 # Held by whoever uses the working copy: a directory, since mkdir is atomic,
-# with the owner's pid inside so that a lock left by a dead process is taken over.
+# with the owner's pid and start time inside, so that a lock left by a dead
+# process is taken over even when another one has its number now.
 SYNC_LOCK_DIR="${CONFIG_DIR}/sync-lock"
 # What the last sync left out because git ignores it, and which of those files an
 # earlier one had published: `sync status` and `doctor` show both, since the
@@ -4698,27 +4699,81 @@ sync_never_synced() {
         && sync_git rev-parse --verify -q HEAD >/dev/null 2>&1
 }
 
+# When a process started, which tells it from a later one with the same number.
+# Prints nothing when that cannot be known.
+sync_process_start() {
+    local stat
+    if stat=$(cat "/proc/$1/stat" 2>/dev/null) && [ -n "$stat" ]; then
+        # Ticks since boot, field 22: the start that ps prints is derived from
+        # them and can move by a second. Field 2, the name, can hold anything.
+        # shellcheck disable=SC2086  # deliberate: split into fields
+        set -- ${stat##*) }
+        [ $# -ge 20 ] || return 0
+        shift 19
+        printf '%s %s' "$1" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    else
+        LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null || true
+    fi
+}
+
+# True when the process that took a lock is gone. In doubt, it is not.
+sync_lock_is_stale() {
+    local dir="$1" pid started now minutes
+    pid=$(cat "${dir}/pid" 2>/dev/null) || pid=""
+    is_uint "$pid" || return 1
+    kill -0 "$pid" 2>/dev/null || return 0
+    now=$(sync_process_start "$pid")
+    [ -n "$now" ] || return 1
+    started=$(cat "${dir}/started" 2>/dev/null) || started=""
+    if [ -n "$started" ]; then
+        [ "$started" != "$now" ]
+        return
+    fi
+    # Taken by an older ccs: an owner cannot be younger than its lock
+    minutes=$(ps -o etime= -p "$pid" 2>/dev/null | awk -F'[-:]' '
+        { print (NF > 3 ? $(NF - 3) : 0) * 1440 + (NF > 2 ? $(NF - 2) : 0) * 60 + $(NF - 1) }') || minutes=""
+    is_uint "$minutes" || return 1
+    [ -n "$(find "${dir}/pid" -mmin "+$((minutes + 5))" 2>/dev/null)" ]
+}
+
+# sync_lock_break <pid> — remove the lock of a process that is gone. Moved away
+# first: another process may be doing the same, and have taken it since.
+sync_lock_break() {
+    local aside="${SYNC_LOCK_DIR}.$$" pid
+    rm -rf "$aside"
+    mv "$SYNC_LOCK_DIR" "$aside" 2>/dev/null || return 1
+    pid=$(cat "${aside}/pid" 2>/dev/null) || pid=""
+    if [ "$pid" != "$1" ] || { [ -n "$pid" ] && ! sync_lock_is_stale "$aside"; }; then
+        [ -e "$SYNC_LOCK_DIR" ] || mv "$aside" "$SYNC_LOCK_DIR" 2>/dev/null || true
+        return 1
+    fi
+    rm -rf "$aside"
+}
+
 # One sync at a time: they share the working copy, and staging ~/.claude while
 # another one restores it would publish the half-written state as deletions.
 # sync_lock <seconds to wait>; returns 1 when another sync still holds it.
 sync_lock() {
-    local left="$1" pid
+    local left="$1" pid grace=1
     while ! mkdir "$SYNC_LOCK_DIR" 2>/dev/null; do
         [ -d "$SYNC_LOCK_DIR" ] || return 1
         pid=$(cat "${SYNC_LOCK_DIR}/pid" 2>/dev/null) || pid=""
-        if is_uint "$pid" && ! kill -0 "$pid" 2>/dev/null; then
-            rm -rf "$SYNC_LOCK_DIR"
+        if sync_lock_is_stale "$SYNC_LOCK_DIR" && sync_lock_break "$pid"; then
             continue
         fi
         if [ "$left" -le 0 ]; then
-            # No pid at all after the wait: its owner died before writing one
+            # No pid: its owner is about to write it, or died before it could
             [ -z "$pid" ] || return 1
-            rm -rf "$SYNC_LOCK_DIR"
-            continue
+            if [ "$grace" -eq 0 ]; then
+                sync_lock_break "" || return 1
+                continue
+            fi
+            grace=0
         fi
         left=$((left - 1))
         sleep 1
     done
+    sync_process_start "$$" > "${SYNC_LOCK_DIR}/started" || return 1
     printf '%s\n' "$$" > "${SYNC_LOCK_DIR}/pid"
 }
 

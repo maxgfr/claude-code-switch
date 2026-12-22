@@ -3730,6 +3730,47 @@ printf '999999\n' > "$OTHER/.claude-provider/sync-lock/pid"
 HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi >/dev/null 2>&1
 assert_contains "a lock left by a dead process is taken over" "late.md" "$(remote_files)"
 assert_eq "and released" "false" "$([ -e "$OTHER/.claude-provider/sync-lock" ] && echo true || echo false)"
+
+# The number of a dead owner is given to another process sooner or later. This
+# shell stands for it: alive, and not the one that took the lock.
+LOCK="$OTHER/.claude-provider/sync-lock"
+launch_b() { HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi >/dev/null 2>&1; }
+mkdir "$LOCK"
+printf '%s\n' "$$" > "$LOCK/pid"
+printf 'Mon Jan  1 00:00:00 2024\n' > "$LOCK/started"
+printf 'x\n' > "$OTHER/.claude/commands/reused.md"
+launch_b
+assert_contains "a lock whose number was given to another process is taken over" "reused.md" "$(remote_files)"
+rm -rf "$LOCK"
+# An older ccs did not write when it started
+mkdir "$LOCK"
+printf '%s\n' "$$" > "$LOCK/pid"
+touch -t 202401010000 "$LOCK/pid"
+printf 'x\n' > "$OTHER/.claude/commands/reused-old.md"
+launch_b
+assert_contains "one from an older ccs too" "reused-old.md" "$(remote_files)"
+rm -rf "$LOCK"
+# A sync that has just taken the lock, before it wrote its number
+mkdir "$LOCK"
+( sleep 0.5 2>/dev/null || sleep 1; printf '%s\n' "$$" > "$LOCK/pid" ) &
+printf 'x\n' > "$OTHER/.claude/commands/early.md"
+launch_b
+wait
+assert_not_contains "a lock without a number yet is not taken" "early.md" "$(remote_files)"
+rm -rf "$LOCK"
+# A real one, busy on the network for as long as the file is there
+: > "$TEST_CONFIG_DIR/busy"
+printf '#!/bin/sh\nwhile [ -e "%s/busy" ]; do sleep 1; done\n' "$TEST_CONFIG_DIR" > "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
+chmod +x "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1 &
+i=0
+while [ ! -s "$LOCK/pid" ] && [ "$i" -lt 20 ]; do i=$((i + 1)); sleep 1; done
+owner=$(cat "$LOCK/pid" 2>/dev/null) || owner="none"
+launch_b
+assert_eq "the lock of a live sync is left alone" "$owner" "$(cat "$LOCK/pid" 2>/dev/null)"
+rm "$TEST_CONFIG_DIR/busy"
+wait
+rm "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
 rm -rf "$NM_DIR"
 teardown
 

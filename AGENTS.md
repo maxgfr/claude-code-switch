@@ -479,7 +479,10 @@ config.
   and `pull` used to refuse for the same reason. The local version is in the snapshot
 - **One sync at a time** (`sync_lock`, `$SYNC_LOCK_DIR`, a directory with the owner's pid): staging
   while another process restores would publish the half-written state. The auto path skips when it
-  is taken, the commands wait 30 s, a lock whose pid is dead is taken over
+  is taken, the commands wait 30 s, a lock whose owner is dead is taken over. A pid is given to
+  another process later, so the lock also holds the owner's start time (`sync_process_start`: `/proc`
+  ticks on Linux, where the `lstart` of `ps` can move by a second; `ps` elsewhere). When in doubt the
+  owner is alive: never take the lock of a running sync
 - `sync_scan_secrets` gates every push (`--force` overrides). It reads every byte (`grep -a`, C locale): `-I`
   skipped a file with a key for one Latin-1 letter. It prints the file, the line and 12
   characters: its output reaches terminals and agents, so it must not repeat the secret. In the auto path it returns 3 and the
