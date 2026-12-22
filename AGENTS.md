@@ -411,7 +411,8 @@ config.
   such a skill used to come back as a frozen copy on the very machine it was linked on — at
   every pull, so a SessionStart pull hook detached every linked skill from its checkout. A link
   whose target is gone is not held: on a new machine the copy is the point. A top-level path that is
-  itself a link (`CLAUDE.md`, `settings.json` from a dotfiles checkout) is held the same way. `sync_apply` removes
+  itself a link (`CLAUDE.md`, `settings.json` from a dotfiles checkout) is held the same way, and so is
+  a link to a directory deeper in a skill. `sync_apply` removes
   held paths from the incoming tree in both modes (bsdtar also refuses to extract into a linked
   directory) and moves the local ones aside around a mirror's `rm -rf`
 - **Never `git add -f`: ignored files are left out, named and held.** Plain `git add -A` hid them
@@ -419,12 +420,16 @@ config.
   on purpose. `sync_stage` removes them from the staged tree itself (`SYNC_IGNORED`), so what is
   scanned for secrets is exactly what is committed, and `sync_held_paths` keeps them through a
   restore, like a nested `.git` and `node_modules`. When the remote deleted the skill they belong
-  to, they stay in the snapshot. A linked skill also follows the rules of its checkout
-  (`sync_ignored_in_links`); when that checkout ignores the linked directory itself, only the rules
-  that match the directory are set aside (`sync_ignored_below`). The list comes from `git ls-files`, not `check-ignore --stdin`, which
+  to, they stay in the snapshot. The
+  staged tree holds only the `.gitignore` files of the skills, so `sync_ignored` adds the rest: the one
+  of `~/.claude` and those of a repository around it (`sync_ignored_here`), and the rules of every
+  checkout below, linked at any depth or made in place (`sync_ignored_in_checkouts`,
+  `.git/info/exclude` and a local `core.excludesFile` are in none of the copied files). When a
+  checkout ignores the linked directory itself, only the rules that match the directory are set aside
+  (`sync_ignored_below`). The list comes from `git ls-files`, not `check-ignore --stdin`, which
   misses accented names that `tar` wrote decomposed on macOS
 - **An ignored entry of `SYNC_PATHS` is neither published nor deleted.** Global rules often list
-  `CLAUDE.md`; leaving it out of the staged tree removed it from the remote, then from every other
+  `CLAUDE.md`, and `~/.claude/.gitignore` can exclude a folder (`sync_ignored_whole`); leaving it out of the staged tree removed it from the remote, then from every other
   machine. `sync_keep_top_level` puts `HEAD`'s version back in the staged tree, and the push, `sync
   status` and `doctor` say why the file is not synced
 - **The automatic paths print nothing, so they leave files**: `sync-left-out` (the last list),

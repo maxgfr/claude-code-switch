@@ -861,15 +861,16 @@ Three things happen on the way out, so the config actually works when it lands:
 - **ccs's own hook entries are stripped** from `settings.json` and re-attached from local state on
   pull, so you never inherit hooks pointing at scripts your machine does not have.
 
-**What a `.gitignore` excludes stays on this machine.** A skill's own rules, those of the checkout
-it is linked from and your global ones all count: a `.env`, a data folder or a virtualenv is never
+**What a `.gitignore` excludes stays on this machine.** A skill's own rules, those in
+`~/.claude/.gitignore`, those of the checkout it is in or linked from (`.git/info/exclude` and a
+`core.excludesFile` of its own included) and your global ones all count: a `.env`, a data folder or a virtualenv is never
 published, and a pull never deletes it. A linked skill that its checkout ignores as a whole is still
 published, without what the checkout's other rules exclude. `ccs sync push` lists what it left out; `ccs sync status` and
 `ccs doctor` show it too, for the automatic syncs. The cost: an ignored `dist/` does not reach your
 other machines either. If you want one to, un-ignore it in that skill's `.gitignore`
 (`!dist/`). A `.git` or `node_modules` directory is never published, whatever the rules say.
 
-When your global rules exclude `CLAUDE.md`, `settings.json` or a whole folder such as `commands/`,
+When your global rules, or `~/.claude/.gitignore`, exclude `CLAUDE.md`, `settings.json` or a whole folder such as `commands/`,
 ccs does not publish it from this machine and does not delete it either: the remote and your other
 machines keep the version they have, and the push says which rule file to change.
 

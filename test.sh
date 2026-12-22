@@ -4254,6 +4254,82 @@ auto_launch
 assert_contains "init again does not delete another machine's file" "./commands/b.md" "$(remote_files)"
 teardown
 
+# -- Every rule git has for a file, wherever it is written --
+printf '\033[1m[regression: ignore rules outside the skills]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+PROJ="$TEST_CONFIG_DIR/proj"
+printf '.env\n' > "$CLAUDE_HOME/.gitignore"
+printf 'mine\n' > "$CLAUDE_HOME/skills/demo/.env"
+# A checkout made in place, with rules that are in no .gitignore
+git init -q "$CLAUDE_HOME/skills/tool"
+printf 'private.md\n' > "$CLAUDE_HOME/skills/tool/.git/info/exclude"
+printf 'mine\n' > "$CLAUDE_HOME/skills/tool/private.md"
+printf 'tool\n' > "$CLAUDE_HOME/skills/tool/SKILL.md"
+# A linked one that its checkout ignores as a whole, with an excludes file of its own
+git init -q "$PROJ"
+mkdir -p "$PROJ/skills/linked" "$PROJ/shared"
+printf '/skills/\nshared/*.key\n' > "$PROJ/.gitignore"
+printf 'local.md\n' > "$PROJ/excludes"
+git -C "$PROJ" config core.excludesFile excludes
+printf 'linked\n' > "$PROJ/skills/linked/SKILL.md"
+printf 'mine\n' > "$PROJ/skills/linked/local.md"
+ln -s "$PROJ/skills/linked" "$CLAUDE_HOME/skills/linked"
+# And a link further down
+printf 'mine\n' > "$PROJ/shared/a.key"
+printf 'shared\n' > "$PROJ/shared/doc.md"
+ln -s "$PROJ/shared" "$CLAUDE_HOME/skills/demo/shared"
+out=$("$CCS" sync push 2>&1)
+published=$(remote_files)
+for f in skills/demo/.env skills/tool/private.md skills/linked/local.md skills/demo/shared/a.key; do
+    assert_not_contains "$f is not published" "./$f" "$published"
+    assert_contains "and the push names it" "        $f" "$out"
+done
+for f in skills/demo/SKILL.md skills/tool/SKILL.md skills/linked/SKILL.md skills/demo/shared/doc.md; do
+    assert_contains "$f is" "./$f" "$published"
+done
+# Another machine has a version of such a file: it does not replace the one here
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir "$OTHER"
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf 'theirs\n' | tee "$OTHER/.claude/skills/demo/.env" > "$OTHER/.claude/skills/tool/private.md"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "a pull does not overwrite what ~/.claude/.gitignore excludes" "mine" "$(cat "$CLAUDE_HOME/skills/demo/.env")"
+assert_eq "nor what .git/info/exclude does" "mine" "$(cat "$CLAUDE_HOME/skills/tool/private.md")"
+assert_eq "and leaves the link further down alone" "$PROJ/shared" "$(readlink "$CLAUDE_HOME/skills/demo/shared")"
+assert_eq "with the file behind it" "mine" "$(cat "$PROJ/shared/a.key" 2>/dev/null)"
+teardown
+
+# A whole entry excluded there: not published, and not deleted elsewhere either
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+printf '/skills/\n' > "$CLAUDE_HOME/.gitignore"
+printf 'v2\n' > "$CLAUDE_HOME/skills/demo/SKILL.md"
+out=$("$CCS" sync push 2>&1)
+assert_eq "the remote keeps the version it has" "name: demo" \
+    "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:skills/demo/SKILL.md)"
+assert_contains "and the push says why" "exclude what ccs is meant to back up" "$out"
+teardown
+
+# ~/.claude in a repository of the home directory that ignores everything: that
+# rule is about this repository, its others are about the files
+sync_setup
+make_claude_home
+sync_init_repo
+git init -q "$TEST_CONFIG_DIR"
+printf '*\nsecret.md\n' > "$TEST_CONFIG_DIR/.gitignore"
+printf 'mine\n' > "$CLAUDE_HOME/commands/secret.md"
+"$CCS" sync push >/dev/null 2>&1
+published=$(remote_files)
+assert_contains "a home repository that ignores all does not stop the backup" "./skills/demo/SKILL.md" "$published"
+assert_not_contains "and its other rules count" "./commands/secret.md" "$published"
+teardown
+
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
 SKILL="$(dirname "$CCS")/skills/claude-code-switch/SKILL.md"
