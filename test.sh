@@ -3907,6 +3907,42 @@ assert_not_contains "but does not print the secret" "abcdefghijklmnop" "$out"
 assert_contains "an OAuth token is caught as well" "CLAUDE.md:3" "$out"
 teardown
 
+# A password in a connection string has no shape of its own, only its place
+sync_setup
+make_claude_home
+sync_init_repo
+{
+    printf 'DATABASE_URL=postgres://admin:hunter2@db.internal:5432/prod\n'
+    printf 'url: "mongodb+srv://app:s3cr3t%%21x@cluster0.ab12.mongodb.net/?retryWrites=true"\n'
+    printf 'redis://:pw7f3k@cache:6379\n'
+    printf 'git clone https://bot:abc123def@git.corp.io/x.git\n'
+} > "$CLAUDE_HOME/skills/demo/real.md"
+cat > "$CLAUDE_HOME/skills/demo/docs.md" <<'DOCS'
+postgres://user:password@host:5432/db
+postgres://user:<password>@db.internal/app
+postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}/app
+postgres://app:$PGPASSWORD@db.internal/app
+mysql://root:{password}@db.internal/app and mysql://%s:%s@%s/app
+postgres://postgres:postgres@db:5432/app
+postgres://admin:hunter2@localhost:5432/app, redis://:pw7f3k@127.0.0.1:6379/0
+https://admin:hunter2@staging.example.com/login
+amqp://app:********@mq.internal, amqp://app:your-password@mq.internal
+ssh://git@github.com:22/x.git http://localhost:8080/@scope/pkg
+docker://nginx:1.27@sha256:0123456789abcdef
+see https://github.com/x/y and mail me@corp.io
+DOCS
+out=$("$CCS" sync push 2>&1 || true)
+for n in 1 2 3 4; do
+    assert_contains "the password in real.md line $n is caught" "real.md:$n:" "$out"
+done
+assert_not_contains "no example in the documentation is" "docs.md" "$out"
+for word in hunter2 s3cr3t pw7f3k abc123def; do
+    assert_not_contains "$word is not printed" "$word" "$out"
+done
+rm "$CLAUDE_HOME/skills/demo/real.md"
+assert_exit "documentation alone is pushed" "0" "$CCS" sync push
+teardown
+
 # Someone else's config is input, not instructions
 sync_setup
 make_claude_home

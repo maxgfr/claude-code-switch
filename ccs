@@ -4467,6 +4467,7 @@ sync_scan_secrets() {
         -e '"apiKey"[[:space:]]*:[[:space:]]*"[^"]+"' \
         -e 'ANTHROPIC_(API_KEY|AUTH_TOKEN)"?[[:space:]]*[:=][[:space:]]*"?[A-Za-z0-9_-]{12,}' \
         "$root" 2>/dev/null) || rc=$?
+    hits=$(printf '%s\n%s\n' "$hits" "$(sync_scan_urls "$root")" | sed '/^$/d')
     if [ -z "$hits" ] && [ "$rc" -gt 1 ]; then
         printf '    some files could not be read, so not checked\n' >&2
         return 1
@@ -4477,6 +4478,22 @@ sync_scan_secrets() {
     printf '%s\n' "$hits" | head -20 | LC_ALL=C sed -e "s|^${root}/|    |" \
         -e 's/^\(.*:[0-9][0-9]*:\)\(.\{12\}\).*/\1\2…/' >&2
     return 1
+}
+
+# scheme://user:password@host, as in DATABASE_URL. Documentation is full of
+# them, and a scan that cries wolf ends in --force, so three kinds are left
+# alone: a variable or a <placeholder>, a stand-in word such as "password", and
+# a server on this machine or on example.com. Only the scheme is printed: the
+# password may come right after it.
+sync_scan_urls() {
+    LC_ALL=C grep -RanoE --exclude-dir=.git \
+        "[A-Za-z][A-Za-z0-9+.-]*://[^][:space:]/@:\"'\`<>]*:[^][:space:]/@\"'\`<>]+@[^][:space:]/\"'\`<>]+" \
+        "$1" 2>/dev/null \
+        | LC_ALL=C grep -aviE \
+            -e '://[^@]*:(\$[({A-Za-z_]|\{|%[({s])[^@]*@' \
+            -e '://[^@]*:(\*+|x+|\.+|…|((your|my|the|some|db)[-_]?)?(password|passwd|passw|pass|pwd|pw|secret|token|key)|change[-_]?(me|it)|example|placeholder|redacted|user|username|postgres|root|admin|guest|test)@' \
+            -e '@(localhost|127\.[0-9.]+|0\.0\.0\.0|([a-z0-9-]+\.)*example(\.[a-z]+)?|host|hostname|sha256|\$[({A-Za-z_].*|\{.*)(:[^:]*)?([?#,].*)?$' \
+        | LC_ALL=C sed 's|\(:[0-9][0-9]*:[A-Za-z][A-Za-z0-9+.-]*://\).*|\1|' || true
 }
 
 # Build the tree to publish inside the working copy.

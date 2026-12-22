@@ -874,7 +874,8 @@ and to erase it delete that remote and `ccs sync init` a new one.
 
 A **secret scan** runs before every push and refuses to publish anything shaped like a credential
 (`sk-ant-…`, GitHub, GitLab, Slack, npm, Google and AWS tokens, private key blocks, an `apiKey`
-field). It names the file and line, not the secret. `--force` overrides it.
+field, a URL with a password such as `postgres://app:…@db.internal`). Variables, placeholders and local
+or `example.com` addresses pass. It names the file and line, not the secret. `--force` overrides it.
 
 ### Gist or repo
 
