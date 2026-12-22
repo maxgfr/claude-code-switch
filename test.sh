@@ -4531,6 +4531,28 @@ assert_not_contains "a killed import leaves them out" "notify.sh" "$(cat "$CLAUD
 assert_contains "and the next sync puts them back" "notify.sh" "$(cat "$CLAUDE_HOME/settings.json")"
 teardown
 
+# -- An ignored file that an older ccs published, and that is gone from here --
+printf '\033[1m[regression: published, ignored, then deleted]\033[0m\n'
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    printf 'old\n' > "$CLAUDE_HOME/skills/demo/.env"
+    printf 'data\n' > "$CLAUDE_HOME/commands/kept.md"
+    "$CCS" sync push >/dev/null 2>&1
+    rm "$CLAUDE_HOME/skills/demo/.env" "$CLAUDE_HOME/commands/kept.md"
+    out=$("$CCS" sync push 2>&1)
+    assert_not_contains "$kind: a deletion alone is no news" "published by an earlier sync" "$out"
+    printf '.env\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+    out=$("$CCS" sync push 2>&1)
+    assert_contains "$kind: the push names the file by today's rules" "        skills/demo/.env" "$out"
+    assert_not_contains "$kind: and no other" "kept.md" "$out"
+    assert_contains "$kind: so does status" "        skills/demo/.env" "$("$CCS" sync status 2>&1)"
+    assert_contains "$kind: and doctor" "skills/demo/.env" "$("$CCS" doctor 2>&1 || true)"
+    teardown
+done
+
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
 SKILL="$(dirname "$CCS")/skills/claude-code-switch/SKILL.md"

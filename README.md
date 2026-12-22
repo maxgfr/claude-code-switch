@@ -875,9 +875,13 @@ When your global rules, or `~/.claude/.gitignore`, exclude `CLAUDE.md`, `setting
 ccs does not publish it from this machine and does not delete it either: the remote and your other
 machines keep the version they have, and the push says which rule file to change.
 
-If any earlier sync had published an ignored file, the next push removes it from the current
-version and says so — but **the history of the gist or repo keeps it**. Change every secret in it,
+If any earlier sync had published an ignored file, even one that you deleted since, the next push
+removes it from the current version and says so — but **the history of the gist or repo keeps it**. Change every secret in it,
 and to erase it delete that remote and `ccs sync init` a new one.
+
+**Update ccs on every machine that shares the remote.** With 1.17.1 or older, and
+after a downgrade to one, a pull deletes the ignored files from `~/.claude`, since the remote does not
+have them: they are then only in the snapshot that the pull took first.
 
 A **secret scan** runs before every push and refuses to publish anything shaped like a credential
 (`sk-ant-…` and other `sk-…` keys, GitHub, GitLab, HuggingFace, Slack, npm, Google and AWS tokens, private key blocks, an `apiKey`

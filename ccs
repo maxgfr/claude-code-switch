@@ -4753,41 +4753,96 @@ sync_print_list() {
 
 # Ignored files that any commit of the remote has, pushed by an older ccs or
 # before the rule existed. The next commit removes them, the history does not.
-# The commits are all here, so this asks nothing of the network; those that were
-# searched already are skipped while the list of ignored files is the same.
+# By name, against the rules of today: the file may be gone from here. The
+# commits are all here, so this asks nothing of the network; those that were
+# searched already are skipped while the rules are the same.
 sync_find_exposed() {
-    local ref
-    [ -n "$SYNC_IGNORED" ] || return 0
+    local ref rules seen names whole found
     set --
     for ref in HEAD "refs/remotes/origin/$(sync_branch)"; do
-        if sync_git rev-parse --verify -q "$ref" >/dev/null 2>&1; then set -- "$@" "$ref"; fi
+        if sync_has "$ref"; then set -- "$@" "$ref"; fi
     done
     [ $# -gt 0 ] || return 0
-    if [ "$(cat "$SYNC_LEFT_OUT_FILE" 2>/dev/null)" = "$SYNC_IGNORED" ] \
-        && sync_git rev-parse --verify -q refs/ccs/searched >/dev/null 2>&1; then
+    rules=$(mktemp -d)
+    sync_collect_rules "${rules}/tree" || { rm -rf "$rules"; return 1; }
+    seen=$(sync_rules_id "${rules}/tree")
+    if [ "$(sync_git config ccs.searched 2>/dev/null)" = "$seen" ] && sync_has refs/ccs/searched; then
         set -- "$@" ^refs/ccs/searched
     fi
-    sync_git rev-list "$@" 2>/dev/null \
+    names=$(sync_git rev-list "$@" 2>/dev/null \
         | sync_git diff-tree --stdin --root -r -z --no-renames --no-commit-id --name-only 2>/dev/null \
         | tr '\0' '\n' \
         | if [ "$SYNC_KIND" = "gist" ]; then sed 's/%2F/\//g; s/%25/%/g'; else cat; fi \
-        | CCS_IGNORED="$SYNC_IGNORED" CCS_KEPT="$SYNC_KEPT" awk '
-            BEGIN {
-                n = split(ENVIRON["CCS_IGNORED"], top, "\n")
-                k = split(ENVIRON["CCS_KEPT"], kept, "\n")
+        | CCS_PATHS="$SYNC_PATHS" awk '
+            BEGIN { n = split(ENVIRON["CCS_PATHS"], p, " ") }
+            { for (i = 1; i <= n; i++) if (index($0 "/", p[i] "/") == 1) { print; next } }' \
+        | LC_ALL=C sort -u)
+    found=$( { printf '%s\n' "$SYNC_IGNORED"
+        printf '%s\n' "$names" | sed '/^$/d' | tr '\n' '\0' \
+            | ( cd "${rules}/tree" && git --git-dir=.git --work-tree=. check-ignore --no-index -z --stdin 2>/dev/null ) \
+            | tr '\0' '\n'; } | sed '/^$/d')
+    rm -rf "$rules"
+    [ -n "$found" ] || { sync_git config ccs.searched "$seen"; return 0; }
+    # What is excluded as a whole is about the rule, not about a secret
+    whole=$(sync_ignored_whole) || return 1
+    printf '%s\n' "$names" | CCS_IGNORED="$found" CCS_KEPT="$whole" awk '
+        BEGIN {
+            n = split(ENVIRON["CCS_IGNORED"], top, "\n")
+            for (i = 1; i <= n; i++) ignored[top[i]]
+            k = split(ENVIRON["CCS_KEPT"], kept, "\n")
+        }
+        $0 == "" { next }
+        {
+            for (i = 1; i <= k; i++) if (index($0 "/", kept[i] "/") == 1) next
+            n = split($0, part, "/"); path = ""
+            for (i = 1; i <= n; i++) {
+                path = path part[i]
+                if (path in ignored) { print; next }
+                path = path "/"
             }
-            function below(dir) { return $0 == dir || index($0, dir "/") == 1 }
-            {
-                for (i = 1; i <= k; i++) if (below(kept[i])) next
-                for (i = 1; i <= n; i++) if (below(top[i])) { print; next }
-            }' \
-        | LC_ALL=C sort -u
+        }'
+    sync_git config ccs.searched "$seen" 2>/dev/null || true
+}
+
+# sync_collect_rules <dir> — a repository with the ignore rules of ~/.claude and
+# nothing else. A skill that is not here any more has the ones it had at the
+# last sync: a .gitignore that was deleted on purpose has not.
+sync_collect_rules() {
+    local tree="$1" name p
+    git init -q "$tree" >/dev/null 2>&1 && sync_root_rules "$tree" || return 1
+    ( cd "$CLAUDE_DIR" && for p in $SYNC_PATHS; do
+        [ ! -d "$p" ] || find -L "$p" -name .git -prune -o -name node_modules -prune -o -name .gitignore -type f -print 2>/dev/null || true
+    done ) | while IFS= read -r p; do
+        mkdir -p "$(dirname "${tree}/${p}")" && cat "${CLAUDE_DIR}/${p}" > "${tree}/${p}" || exit 1
+    done || return 1
+    sync_git ls-tree -r -z --name-only HEAD 2>/dev/null | tr '\0' '\n' | grep '\.gitignore$' \
+        | while IFS= read -r name; do
+            p="$name"
+            [ "$SYNC_KIND" != "gist" ] || p=$(printf '%s' "$p" | sed 's/%2F/\//g; s/%25/%/g')
+            sync_path_is_contained "$p" || continue
+            [ ! -d "${CLAUDE_DIR}/$(dirname "$p")" ] || continue
+            { mkdir -p "$(dirname "${tree}/${p}")" && sync_git cat-file blob "HEAD:${name}" > "${tree}/${p}"; } || exit 1
+        done
+}
+
+# One word for the rules in such a repository, the global ones, and their effect
+sync_rules_id() {
+    local tree="$1" global f
+    global=$(git -C "$tree" config --path core.excludesFile 2>/dev/null) \
+        || global="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"
+    { printf '%s\n' "$SYNC_IGNORED"
+      cat "${tree}/.git/info/exclude" "$global" 2>/dev/null || true
+      ( cd "$tree" && find . -name .git -prune -o -type f -print | LC_ALL=C sort | while IFS= read -r f; do
+          printf '%s\n' "$f"
+          cat "$f"
+      done ); } | git hash-object --stdin
 }
 
 # Leave a trace of what was left out, for every path that is about to push
 sync_record_ignored() {
     local exposed
-    exposed=$(sync_find_exposed)
+    exposed=$(sync_find_exposed) \
+        || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was backed up"
     printf '%s' "$SYNC_IGNORED" > "$SYNC_LEFT_OUT_FILE"
     printf '%s' "$SYNC_KEPT" > "$SYNC_KEPT_FILE"
     if [ -n "$exposed" ]; then
