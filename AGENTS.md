@@ -317,7 +317,9 @@ config.
   session ended, so the user quitting after the printed reset is the ordinary case. A dated reset
   in the past now relaunches immediately — the old +1 year turned an hour of lateness into 365 days
   of waiting — unless the same date next year is within `RELAUNCH_WEEKLY_WINDOW` (8 days), which is
-  what "resets Jan 2" means on December 31. An immediate relaunch that hits the limit again waits
+  what "resets Jan 2" means on December 31. The other way round, "resets Dec 31" read on January 1
+  was last night: a date further out than that window is compared with the same one last year, and
+  the nearer of the two is meant. An immediate relaunch that hits the limit again waits
   `RELAUNCH_RETRY_AFTER` (60 s) before the next one, so no reading of the date can loop on API
   calls. A clock-only reset still rolls to tomorrow, since "resets 1am" said at 11pm really is
   tomorrow, but only while the roll lands within `RELAUNCH_STALE_AFTER` (6 h); the window it belongs

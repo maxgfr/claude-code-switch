@@ -3598,6 +3598,27 @@ out=$(CCS_RELAUNCH_NOW=1835510400 PATH="$RL_DIR:$PATH" "$CCS" --relaunch -p hi 2
 assert_contains "a Feb 29 that is past has passed" "has already passed" "$out"
 assert_contains "and claude is started again" "RESUMED:--continue" "$out"
 rm -rf "$RL_DIR"
+# The other way round, and in zones where the year is not the one of UTC.
+# new_year <message> <now> — what ccs says; the first sleep ends it
+new_year() {
+    relaunch_shim "You've hit your weekly limit · resets $1"
+    # shellcheck disable=SC2016  # expanded by the stub
+    printf '#!/bin/sh\nkill "$PPID"\n' > "$RL_DIR/sleep"
+    chmod +x "$RL_DIR/sleep"
+    out=$(CCS_RELAUNCH_NOW="$2" PATH="$RL_DIR:$PATH" "$CCS" --relaunch -p hi 2>&1 || true)
+    rm -rf "$RL_DIR"
+}
+new_year "Dec 31 at 11pm (Europe/Paris)" 1798761600    # 2027-01-01 01:00 there
+assert_contains "a December reset read in January has passed" "has already passed" "$out"
+assert_contains "so claude is started again" "RESUMED:--continue" "$out"
+new_year "Dec 31 at 11pm (Pacific/Auckland)" 1798716600    # 2027-01-01 00:30 there, still 2026 in UTC
+assert_contains "in a zone ahead of UTC too" "has already passed" "$out"
+new_year "Dec 31 at 11pm (America/Los_Angeles)" 1798779600    # 2026-12-31 21:00 there, 2027 in UTC
+assert_contains "in one behind, December 31 is still to come" "in 2h 00m" "$out"
+new_year "Jan 1 at 1am (America/Los_Angeles)" 1798779600
+assert_contains "and January 1 is four hours away" "in 4h 00m" "$out"
+new_year "Oct 20 at 10am (Europe/Paris)" 1790841600    # 2026-10-01 10:00 there
+assert_contains "a reset weeks away, far from the new year, is waited for" "in 456h 00m" "$out"
 # A limit that is still there after an immediate relaunch must not become a
 # loop of back-to-back API calls
 relaunch_shim "$RL_MSG"

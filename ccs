@@ -1599,7 +1599,7 @@ relaunch_detect() {
 # <clock> <date-or-empty> <tz-or-empty> <now> → the epoch of the next such
 # wall-clock time in that zone, or 1 when date(1) will not compute it.
 relaunch_target() {
-    local clock="$1" mdate="$2" tz="$3" now="$4" hm h m ampm y mon d ymd t=""
+    local clock="$1" mdate="$2" tz="$3" now="$4" hm h m ampm y mon d ymd past t=""
     ampm=${clock#"${clock%??}"}
     hm=${clock%??}
     case "$hm" in
@@ -1624,12 +1624,17 @@ relaunch_target() {
         # a year away. The recording is always read after the session ended, so
         # "in the past" is the ordinary case, and the old +1 year turned an hour
         # of lateness into 365 days of waiting.
-        # Except around New Year: "resets Jan 2", read on Dec 31, is next
-        # January. A weekly window is what tells the two apart.
+        # Except around New Year, where the message names no year: "resets
+        # Jan 2", read on Dec 31, is next January, and "resets Dec 31", read on
+        # Jan 1, was last night. A weekly window tells the first apart; for the
+        # second, the nearer of the two dates is the one that was meant.
         if [ "$t" -le "$now" ]; then
             # Feb 29 has no next year: GNU date refuses it, so it is past
             t=$(date_to_epoch "$(printf '%s-%02d-%02d %02d:%02d' "$((y + 1))" "$mon" "$d" "$h" "$m")" "$tz") || t="$now"
             [ $((t - now)) -le "$RELAUNCH_WEEKLY_WINDOW" ] || t="$now"
+        elif [ $((t - now)) -gt "$RELAUNCH_WEEKLY_WINDOW" ]; then
+            past=$(date_to_epoch "$(printf '%s-%02d-%02d %02d:%02d' "$((y - 1))" "$mon" "$d" "$h" "$m")" "$tz") || past=0
+            [ $((now - past)) -gt $((t - now)) ] || t="$now"
         fi
     else
         ymd=$(date_at "$now" %Y-%m-%d "$tz") || return 1
