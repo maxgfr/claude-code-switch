@@ -503,6 +503,10 @@ config.
   skipped a file with a key for one Latin-1 letter. It prints the file, the line and 12
   characters: its output reaches terminals and agents, so it must not repeat the secret. In the auto path it returns 3 and the
   launch continues
+  - A false alarm ends in `--force`, a miss in a leak, so both have tests. `sync_drop_placeholders` reads
+    the value only, never the path or the name: `examples/` and `EXAMPLE_API_KEY` can hold a real key.
+    `sync_scan_assigned` prints the name alone. Split sample tokens in two in `test.sh`: GitHub refuses
+    a push that holds one
 - **A remote names paths, not just files.** In gist mode `%2F` decodes to `/`, so an entry called
   `..%2F..%2F.bashrc` used to walk out of the staging tree and write there — before `sync import`
   had even asked. `sync_path_is_contained` refuses any decoded name that is absolute or contains a

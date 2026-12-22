@@ -885,8 +885,9 @@ have them: they are then only in the snapshot that the pull took first.
 
 A **secret scan** runs before every push and refuses to publish anything shaped like a credential
 (`sk-ant-…` and other `sk-…` keys, GitHub, GitLab, HuggingFace, Slack, npm, Google and AWS tokens, private key blocks, an `apiKey`
-field, a URL with a password such as `postgres://app:…@db.internal`). Variables, placeholders and local
-or `example.com` addresses pass. It names the file and line, not the secret. `--force` overrides it.
+field, a URL with a password such as `postgres://app:…@db.internal`, and a value of 12 characters or
+more, letters and digits, given to a name such as `DB_PASSWORD`, `GITHUB_TOKEN` or `API_KEY`).
+Variables, placeholders such as `YOUR_API_KEY` and local or `example.com` addresses pass. It names the file and line, not the secret. `--force` overrides it.
 
 ### Gist or repo
 

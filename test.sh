@@ -4110,7 +4110,7 @@ out=$("$CCS" sync push 2>&1 || true)
 assert_contains "a refused push names the file and line" "CLAUDE.md:2" "$out"
 assert_not_contains "but does not print the secret" "abcdefghijklmnop" "$out"
 assert_contains "an OAuth token is caught as well" "CLAUDE.md:3" "$out"
-printf 'key: sk-0123456789abcdef0123456789abcdef\nhf_abcdefghijklmnopqrstuvwxyzABCDEFGH\ntask-0123456789abcdef0123456789abcdef\n' > "$CLAUDE_HOME/CLAUDE.md"
+printf 'key: sk-0123456789abcdef0123456789abcdef\nhf_%s\ntask-0123456789abcdef0123456789abcdef\n' abcdefghijklmnopqrstuvwxyzABCDEFGH > "$CLAUDE_HOME/CLAUDE.md"
 out=$("$CCS" sync push 2>&1 || true)
 assert_contains "a DeepSeek-style key is caught" "CLAUDE.md:1" "$out"
 assert_contains "and a HuggingFace token" "CLAUDE.md:2" "$out"
@@ -4552,6 +4552,40 @@ for kind in repo gist; do
     assert_contains "$kind: and doctor" "skills/demo/.env" "$("$CCS" doctor 2>&1 || true)"
     teardown
 done
+
+# -- Secrets that only their name gives away, and examples that are none --
+# The samples are in two parts: GitHub refuses a push that holds a whole one
+printf '\033[1m[regression: literal secrets and placeholders]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+X20=xxxxxxxxxxxxxxxxxxxx
+# shellcheck disable=SC2016  # variables of the samples, not of this file
+{
+    printf 'DB_PASSWORD=k7%s\n' 'Tq!m2Zr9wLx4Bn8vHd'
+    printf 'postgres://admin:hunter%s@${DB_HOST}/app\n' '2z'
+    printf '{"GITHUB_TOKEN": "0f9a8b7c%s"}\n' '6d5e4f3a2b1c'
+    printf 'password: "k7%s"\n' 'Tq-m2Zr9wLx4Bn8vHd'
+    printf 'EXAMPLE_API_KEY=k7%s\n' 'Tqm2Zr9wLx4Bn8vHd'
+} > "$CLAUDE_HOME/skills/demo/real.md"
+# shellcheck disable=SC2016
+{
+    printf 'GITHUB_TOKEN = "YOUR_GITHUB_TOKEN_1"\nANTHROPIC_API_KEY=your-api-key-here\n'
+    printf '"apiKey": "YOUR_API_KEY", "apiKey": "${OPENAI_KEY}"\n'
+    printf 'ANTHROPIC_AUTH_TOKEN=sk-ant-%s\nexport GH=ghp_%s%s\n' "$X20" "$X20" "$X20"
+    printf 'const TOKEN = process.env.GITHUB_TOKEN2\nDB_PASSWORD=${DB_PASSWORD_2024}\n'
+    printf 'API_KEY=/run/secrets/api_key_1\n"nextPageToken": "CiAKGjBpNDd2Nmp2Zml2cXRw"\n'
+    printf 'the password: a word you keep to yourself\nMAX_TOKEN=100000000000\n'
+} > "$CLAUDE_HOME/skills/demo/docs.md"
+out=$("$CCS" sync push 2>&1 || true)
+for n in 1 2 3 4 5; do
+    assert_contains "the secret in real.md line $n is caught" "real.md:$n:" "$out"
+done
+assert_not_contains "no placeholder is" "docs.md" "$out"
+assert_not_contains "and none is printed" "k7" "$out"
+rm "$CLAUDE_HOME/skills/demo/real.md"
+assert_exit "the examples alone are pushed" "0" "$CCS" sync push
+teardown
 
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'

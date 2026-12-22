@@ -4591,7 +4591,8 @@ sync_scan_secrets() {
         -e '"apiKey"[[:space:]]*:[[:space:]]*"[^"]+"' \
         -e 'ANTHROPIC_(API_KEY|AUTH_TOKEN)"?[[:space:]]*[:=][[:space:]]*"?[A-Za-z0-9_-]{12,}' \
         "$root" 2>/dev/null) || rc=$?
-    hits=$(printf '%s\n%s\n' "$hits" "$(sync_scan_urls "$root")" | sed '/^$/d')
+    hits=$(printf '%s\n' "$hits" | sync_drop_placeholders)
+    hits=$(printf '%s\n%s\n%s\n' "$hits" "$(sync_scan_urls "$root")" "$(sync_scan_assigned "$root")" | sed '/^$/d')
     if [ -z "$hits" ] && [ "$rc" -gt 1 ]; then
         printf '    some files could not be read, so not checked\n' >&2
         return 1
@@ -4602,6 +4603,44 @@ sync_scan_secrets() {
     printf '%s\n' "$hits" | head -20 | LC_ALL=C sed -e "s|^${root}/|    |" \
         -e 's/^\(.*:[0-9][0-9]*:\)\(.\{12\}\).*/\1\2…/' >&2
     return 1
+}
+
+# Filter for lines of <file>:<line>:<match>: a value that says itself that it is
+# none, "YOUR_API_KEY", "sk-ant-xxxxxxxx" or "${OPENAI_KEY}", is let through. Only
+# the value is read: a real key can be in examples/, or in EXAMPLE_API_KEY.
+sync_drop_placeholders() {
+    LC_ALL=C awk '{
+        v = $0
+        while (match(v, /:[0-9]+:/)) v = substr(v, RSTART + RLENGTH)
+        if (match(v, /[:=]/)) v = substr(v, RSTART + 1)
+        v = tolower(v)
+        if (v ~ /xxxxxx|\*\*\*|\.\.\.|<|\$[({a-z_]|[{][{]|(^|[^a-z])your|example|placeholder|change[-_]?me|redacted|dummy/) next
+        print
+    }'
+}
+
+# A secret that only its name gives away: DB_PASSWORD=…, "GITHUB_TOKEN": "…", or
+# the same in lower case when the value is quoted. The value has letters and
+# digits, which leaves prose and most code alone, and refers to nothing: not a
+# variable, a path or an address. Only the name is printed.
+sync_scan_assigned() {
+    local names='(PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|SECRET_?KEY|PRIVATE_?KEY)'
+    local small='([Pp]assword|[Pp]asswd|[Ss]ecret|[Tt]oken|[Aa]pi[_-]?[Kk]ey)'
+    {
+        LC_ALL=C grep -RanoE --exclude-dir=.git \
+            "[A-Za-z0-9_]*${names}[\"']?[[:space:]]*[:=][[:space:]]*[\"']?[^][:space:]\"'\`\$<>{}(),;[]{12,}" "$1" 2>/dev/null
+        LC_ALL=C grep -RanoE --exclude-dir=.git \
+            "[A-Za-z0-9_-]*${small}[\"']?[[:space:]]*[:=][[:space:]]*[\"'][^][:space:]\"'\`\$<>{}(),;[]{16,}[\"']" "$1" 2>/dev/null
+    } | sync_drop_placeholders | LC_ALL=C awk '{
+        v = $0; at = 0
+        while (match(v, /:[0-9]+:/)) { at += RSTART + RLENGTH - 1; v = substr(v, RSTART + RLENGTH) }
+        match(v, /[:=]/); name = substr(v, 1, RSTART - 1); v = substr(v, RSTART + 1)
+        gsub(/["\047 \t]/, "", name); gsub(/^[ \t"\047]+|["\047]$/, "", v)
+        if (v !~ /[0-9]/ || v !~ /[A-Za-z]/) next
+        if (v ~ /^[=~.\/]|^[a-z][a-z0-9+.-]*:|^(process|os|import|env|secrets|config|self|this)\.|1234567/) next
+        if (tolower(v) ~ /^test/ || tolower(name) ~ /page|next|continu|cursor/) next
+        print substr($0, 1, at) name
+    }' || true
 }
 
 # scheme://user:password@host, as in DATABASE_URL. Documentation is full of
@@ -4616,7 +4655,7 @@ sync_scan_urls() {
         | LC_ALL=C grep -aviE \
             -e '://[^@]*:(\$[({A-Za-z_]|\{|%[({s])[^@]*@' \
             -e '://[^@]*:(\*+|x+|\.+|…|((your|my|the|some|db)[-_]?)?(password|passwd|passw|pass|pwd|pw|secret|token|key)|change[-_]?(me|it)|example|placeholder|redacted|user|username|postgres|root|admin|guest|test)@' \
-            -e '@(localhost|127\.[0-9.]+|0\.0\.0\.0|([a-z0-9-]+\.)*example(\.[a-z]+)?|host|hostname|sha256|\$[({A-Za-z_].*|\{.*)(:[^:]*)?([?#,].*)?$' \
+            -e '@(localhost|127\.[0-9.]+|0\.0\.0\.0|([a-z0-9-]+\.)*example(\.[a-z]+)?|host|hostname|sha256)(:[^:]*)?([?#,].*)?$' \
         | LC_ALL=C sed 's|\(:[0-9][0-9]*:[A-Za-z][A-Za-z0-9+.-]*://\).*|\1|' || true
 }
 
