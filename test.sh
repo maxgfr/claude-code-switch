@@ -3967,6 +3967,49 @@ assert_eq "and its .env" "DATABASE_URL=postgres://admin:hunter2@db/prod" "$(cat 
 export GIT_CONFIG_GLOBAL="$GLOBAL_BEFORE"
 teardown
 
+# Many people ignore CLAUDE.md in every repository. That is no reason to take it
+# from the backup, and then from every other machine.
+printf '\033[1m[regression: global rules that match what ccs backs up]\033[0m\n'
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    "$CCS" sync push >/dev/null 2>&1
+    OTHER="$TEST_CONFIG_DIR/other-home"
+    mkdir -p "$OTHER" "$TEST_CONFIG_DIR/bin"
+    HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+    HOME="$OTHER" "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+    cp "$GIT_CONFIG_GLOBAL" "$TEST_CONFIG_DIR/gitconfig"
+    printf 'CLAUDE.md\ncommands/\nplugins\n' > "$TEST_CONFIG_DIR/global-ignore"
+    GIT_CONFIG_GLOBAL="$TEST_CONFIG_DIR/gitconfig" git config --global core.excludesFile "$TEST_CONFIG_DIR/global-ignore"
+    printf '# not for the remote\n' > "$CLAUDE_HOME/CLAUDE.md"
+    printf 'v2\n' > "$CLAUDE_HOME/skills/demo/SKILL.md"
+    out=$(GIT_CONFIG_GLOBAL="$TEST_CONFIG_DIR/gitconfig" "$CCS" sync push 2>&1)
+    assert_contains "$kind: the push names the file" "CLAUDE.md" "$out"
+    assert_contains "$kind: and where the rule is" "core.excludesFile" "$out"
+    assert_not_contains "$kind: without crying leak" "published by an earlier sync" "$out"
+    assert_contains "$kind: so does doctor" "global git ignore rules" "$("$CCS" doctor 2>&1 || true)"
+    printf '#!/bin/sh\n' > "$TEST_CONFIG_DIR/bin/claude"
+    chmod +x "$TEST_CONFIG_DIR/bin/claude"
+    "$CCS" sync auto on >/dev/null 2>&1
+    GIT_CONFIG_GLOBAL="$TEST_CONFIG_DIR/gitconfig" PATH="$TEST_CONFIG_DIR/bin:$PATH" "$CCS" -p hi >/dev/null 2>&1
+    HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+    assert_eq "$kind: the other machine keeps its CLAUDE.md, and does not get this one" "# global rules" \
+        "$(cat "$OTHER/.claude/CLAUDE.md" 2>/dev/null)"
+    assert_eq "$kind: an ignored folder" "run it" "$(cat "$OTHER/.claude/commands/go.md" 2>/dev/null)"
+    assert_eq "$kind: and one above a synced file" '{"plugins":[]}' "$(cat "$OTHER/.claude/plugins/installed_plugins.json" 2>/dev/null)"
+    assert_eq "$kind: the rest is synced" "v2" "$(cat "$OTHER/.claude/skills/demo/SKILL.md" 2>/dev/null)"
+    GIT_CONFIG_GLOBAL="$TEST_CONFIG_DIR/gitconfig" "$CCS" sync pull >/dev/null 2>&1
+    assert_eq "$kind: a pull here leaves the local one" "# not for the remote" "$(cat "$CLAUDE_HOME/CLAUDE.md")"
+    out=$("$CCS" sync push 2>&1)
+    assert_not_contains "$kind: without the rule, no more warning" "core.excludesFile" "$out"
+    assert_eq "$kind: and it is synced again" "# not for the remote" \
+        "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:CLAUDE.md)"
+    teardown
+done
+
 # What an older ccs had published: gone from the next commit, still in history
 printf '\033[1m[regression: ignored files published before]\033[0m\n'
 for kind in repo gist; do

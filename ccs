@@ -96,6 +96,7 @@ SYNC_LOCK_DIR="${CONFIG_DIR}/sync-lock"
 # automatic paths print nothing.
 SYNC_LEFT_OUT_FILE="${CONFIG_DIR}/sync-left-out"
 SYNC_EXPOSED_FILE="${CONFIG_DIR}/sync-exposed"
+SYNC_KEPT_FILE="${CONFIG_DIR}/sync-kept"      # see sync_top_level
 SYNC_MANIFEST=".ccs-sync"
 SYNC_HOME_TOKEN="__CCS_HOME__"                # stands in for $HOME in the remote
 SYNC_ESC_TOKEN="__CCS_ESC__"                  # escapes a literal SYNC_HOME_TOKEN in content
@@ -2938,6 +2939,10 @@ doctor_sync() {
         doctor_ok "sync leaves out what a .gitignore excludes — on this machine only:"
         sync_print_list "$(cat "$SYNC_LEFT_OUT_FILE")"
     fi
+    if [ -s "$SYNC_KEPT_FILE" ]; then
+        doctor_warn "your global git ignore rules keep these from being synced (see 'ccs sync status'):"
+        sync_print_list "$(cat "$SYNC_KEPT_FILE")"
+    fi
     if [ -s "$SYNC_EXPOSED_FILE" ]; then
         doctor_warn "ignored files are in the history of the sync remote (see 'ccs sync status'):"
         sync_print_list "$(cat "$SYNC_EXPOSED_FILE")"
@@ -4542,10 +4547,40 @@ sync_scan_urls() {
         | LC_ALL=C sed 's|\(:[0-9][0-9]*:[A-Za-z][A-Za-z0-9+.-]*://\).*|\1|' || true
 }
 
+# The ignored paths that ccs promises to back up as a whole: CLAUDE.md,
+# settings.json, skills… Only the user's global rules can match one, and they are
+# written with repositories in mind: many list CLAUDE.md. Such a path is not
+# published, but reading it as a deletion took it from every other machine.
+sync_top_level() {
+    local p
+    printf '%s\n' "$SYNC_IGNORED" | while IFS= read -r p; do
+        case " $SYNC_PATHS " in
+            *" $p "*|*" $p/"*) ;;
+            *) continue ;;
+        esac
+        # Git also names a folder when all it holds is ignored: not the same
+        if [ ! -d "${SYNC_DIR}/${p}" ] || sync_git check-ignore -q --no-index -- "$p" 2>/dev/null; then
+            printf '%s\n' "$p"
+        fi
+    done
+}
+
+# Those stay on the remote as they are: neither updated nor deleted from here
+sync_keep_top_level() {
+    local p
+    printf '%s\n' "$SYNC_KEPT" | while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        if [ "$SYNC_KIND" = "gist" ]; then p=$(printf '%s' "$p" | sed 's#/#%2F#g'); fi
+        sync_git checkout --quiet HEAD -- ":(literal)$p" >/dev/null 2>&1 || true
+        [ "$SYNC_KIND" != "gist" ] || sync_git checkout --quiet HEAD -- "${p}%2F*" >/dev/null 2>&1 || true
+    done
+}
+
 # Build the tree to publish inside the working copy.
 # Returns 1 when ~/.claude holds nothing worth backing up — the caller decides
 # whether that is an error (push) or just something to report (status).
-# SYNC_IGNORED then lists what was left out because git ignores it.
+# SYNC_IGNORED then lists what was left out because git ignores it, SYNC_KEPT
+# those of it that the remote keeps.
 sync_stage() {
     local paths p
     paths=$(sync_existing_paths "$CLAUDE_DIR")
@@ -4559,6 +4594,7 @@ sync_stage() {
     SYNC_IGNORED=$(sync_ignored "$SYNC_DIR" && sync_ignored_in_links) \
         || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was backed up"
     SYNC_IGNORED=$(printf '%s\n' "$SYNC_IGNORED" | sed '/^$/d' | sync_topmost)
+    SYNC_KEPT=$(sync_top_level)
     while IFS= read -r p; do
         [ -z "$p" ] || rm -rf "${SYNC_DIR:?}/${p}"
     done <<EOF
@@ -4583,6 +4619,7 @@ EOF
     if [ "$SYNC_KIND" = "gist" ]; then
         sync_flatten_tree "$SYNC_DIR"
     fi
+    sync_keep_top_level
     return 0
 }
 
@@ -4602,9 +4639,16 @@ sync_find_exposed() {
     for ref in HEAD "origin/$(sync_branch)"; do
         sync_git -c core.quotePath=false ls-tree -r --name-only "$ref" 2>/dev/null || true
     done | if [ "$SYNC_KIND" = "gist" ]; then sed 's/%2F/\//g; s/%25/%/g'; else cat; fi \
-        | CCS_IGNORED="$SYNC_IGNORED" awk '
-            BEGIN { n = split(ENVIRON["CCS_IGNORED"], top, "\n") }
-            { for (i = 1; i <= n; i++) if ($0 == top[i] || index($0, top[i] "/") == 1) { print; next } }' \
+        | CCS_IGNORED="$SYNC_IGNORED" CCS_KEPT="$SYNC_KEPT" awk '
+            BEGIN {
+                n = split(ENVIRON["CCS_IGNORED"], top, "\n")
+                k = split(ENVIRON["CCS_KEPT"], kept, "\n")
+            }
+            function below(dir) { return $0 == dir || index($0, dir "/") == 1 }
+            {
+                for (i = 1; i <= k; i++) if (below(kept[i])) next
+                for (i = 1; i <= n; i++) if (below(top[i])) { print; next }
+            }' \
         | LC_ALL=C sort -u
 }
 
@@ -4612,6 +4656,7 @@ sync_find_exposed() {
 sync_record_ignored() {
     local exposed
     printf '%s' "$SYNC_IGNORED" > "$SYNC_LEFT_OUT_FILE"
+    printf '%s' "$SYNC_KEPT" > "$SYNC_KEPT_FILE"
     exposed=$(sync_find_exposed)
     [ -n "$exposed" ] || return 0
     exposed=$( { cat "$SYNC_EXPOSED_FILE" 2>/dev/null || true; printf '%s\n' "$exposed"; } | LC_ALL=C sort -u)
@@ -4624,7 +4669,17 @@ sync_report_ignored() {
         sync_print_list "$SYNC_IGNORED" >&2
         printf '    To back one up, un-ignore it in the .gitignore of that skill.\n' >&2
     fi
+    sync_report_kept
     sync_report_exposed
+}
+
+sync_report_kept() {
+    [ -s "$SYNC_KEPT_FILE" ] || return 0
+    warn "your global git ignore rules exclude what ccs is meant to back up:"
+    sync_print_list "$(cat "$SYNC_KEPT_FILE")" >&2
+    printf '%s\n' "    It is not synced from here, and the remote and your other machines keep the
+    version they have. To sync it, take it out of the file that
+    'git config --global core.excludesFile' names (default: ~/.config/git/ignore)." >&2
 }
 
 sync_report_exposed() {
@@ -5262,7 +5317,7 @@ cmd_sync_init() {
     config_set "_sync" "remote" "$SYNC_REMOTE"
     config_set "_sync" "kind" "$kind"
     SYNC_KIND="$kind"
-    rm -f "$SYNC_LEFT_OUT_FILE" "$SYNC_EXPOSED_FILE"
+    rm -f "$SYNC_LEFT_OUT_FILE" "$SYNC_EXPOSED_FILE" "$SYNC_KEPT_FILE"
     sync_clone
 
     info "Sync configured — ${C_BOLD}${kind}${C_RESET} at ${C_CYAN}${SYNC_REMOTE}${C_RESET}"
@@ -5569,6 +5624,7 @@ cmd_sync_status() {
                 "${C_BOLD}" "${C_RESET}" "${C_DIM}" "$CLAUDE_DIR" "${C_RESET}"
         fi
     fi
+    sync_report_kept
     sync_report_exposed
     printf '\n'
 }
@@ -5652,7 +5708,7 @@ cmd_sync_off() {
     config_set "_sync" "remote" ""
     config_set "_sync" "auto_launch" "false"
     rm -rf "$SYNC_DIR"
-    rm -f "$SYNC_STATE_FILE" "$SYNC_LEFT_OUT_FILE" "$SYNC_EXPOSED_FILE"
+    rm -f "$SYNC_STATE_FILE" "$SYNC_LEFT_OUT_FILE" "$SYNC_EXPOSED_FILE" "$SYNC_KEPT_FILE"
     info "Sync disabled — $CLAUDE_DIR and $SYNC_BACKUP_DIR were left untouched"
 }
 

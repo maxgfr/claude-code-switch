@@ -423,9 +423,13 @@ config.
   (`sync_ignored_in_links`); when that checkout ignores the linked directory itself, only the rules
   that match the directory are set aside (`sync_ignored_below`). The list comes from `git ls-files`, not `check-ignore --stdin`, which
   misses accented names that `tar` wrote decomposed on macOS
-- **The automatic paths print nothing, so they leave files**: `sync-left-out` (the last list) and
-  `sync-exposed` (ignored files the remote's history holds), read by `sync status` and `doctor`.
-  `sync init` clears both
+- **An ignored entry of `SYNC_PATHS` is neither published nor deleted.** Global rules often list
+  `CLAUDE.md`; leaving it out of the staged tree removed it from the remote, then from every other
+  machine. `sync_keep_top_level` puts `HEAD`'s version back in the staged tree, and the push, `sync
+  status` and `doctor` say why the file is not synced
+- **The automatic paths print nothing, so they leave files**: `sync-left-out` (the last list),
+  `sync-kept` (its top-level entries, above) and `sync-exposed` (ignored files the remote's history
+  holds), read by `sync status` and `doctor`. `sync init` clears them
 - **One snapshot directory per restore.** `sync_backup_claude` stamps to the second and used to
   reuse the directory for two restores in the same second; the second extraction met the first
   one's files and tar's failure ended ccs mid-restore under `set -e`. It now suffixes `-2`, `-3`…
