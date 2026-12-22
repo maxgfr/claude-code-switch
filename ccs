@@ -4642,6 +4642,8 @@ sync_git_identity() {
 sync_clone() {
     require_git
     rm -rf "$SYNC_DIR"
+    # A fresh clone is in step with nothing here, whatever was synced before
+    rm -f "$SYNC_STATE_FILE"
     mkdir -p "$CONFIG_DIR"
     if ! sync_git_clone "$SYNC_REMOTE" "$SYNC_DIR" 2>/dev/null; then
         rm -rf "$SYNC_DIR"
@@ -4749,8 +4751,48 @@ sync_restore() {
         sync_merge_ccs_config "$tree"
     fi
     sync_mark local
+    sync_remember_held
     rm -f "$SYNC_CRITICAL_FILE" 2>/dev/null || true
     rm -rf "$tree"
+    return 0
+}
+
+# An automatic restore leaves linked paths and the ccs config as they are here,
+# so they can be older than HEAD. The next automatic push took that for an edit
+# and put the older version back over the other machine's. refs/ccs/held is the
+# tree of ~/.claude right after a restore: it tells an edit from a leftover.
+sync_remember_held() {
+    local tree
+    if sync_stage && sync_git add -A && tree=$(sync_git write-tree 2>/dev/null); then
+        sync_mark held "$tree"
+    fi
+    sync_git reset --hard --quiet HEAD
+    return 0
+}
+
+# After staging: take HEAD's version of those paths unless they were edited
+# here. Automatic paths only — an explicit push publishes what is here — and
+# only what the remote has, so that a new link is still published.
+sync_drop_unedited() {
+    local p files
+    [ -n "${CCS_SYNC_BATCH:-}" ] || return 0
+    sync_git rev-parse --verify -q refs/ccs/held >/dev/null 2>&1 || return 0
+    files=$(sync_git -c core.quotePath=false ls-tree -r --name-only HEAD 2>/dev/null) || return 0
+    { sync_links; printf 'ccs/config\n'; } | while IFS= read -r p; do
+        set -- ":(literal)$p"
+        if [ "$SYNC_KIND" = "gist" ]; then
+            p=$(printf '%s' "$p" | sed 's/%/%25/g; s#/#%2F#g')
+            set -- ":(literal)$p" "${p}%2F*"
+        fi
+        printf '%s\n' "$files" | CCS_P="$p" awk '
+            BEGIN { p = ENVIRON["CCS_P"]; rc = 1 }
+            $0 == p || index($0, p "/") == 1 || index($0, p "%2F") == 1 { rc = 0 }
+            END { exit rc }' || continue
+        sync_git diff --cached --quiet refs/ccs/held -- "$@" 2>/dev/null || continue
+        sync_git reset --quiet HEAD -- "$@" >/dev/null 2>&1 || true
+        sync_git clean -fdxq -- "$@" >/dev/null 2>&1 || true
+        sync_git checkout --quiet -- "$@" >/dev/null 2>&1 || true
+    done
     return 0
 }
 
@@ -5149,6 +5191,7 @@ cmd_sync_push() {
     fi
 
     sync_git add -A
+    sync_drop_unedited
     local changed=""
     if [ -n "$(sync_git status --porcelain)" ]; then
         if [ -n "$dry" ]; then
@@ -5258,7 +5301,7 @@ cmd_sync_pull() {
 
 cmd_sync_import() {
     local src="" adopt="" with_ccs="" yes="" additive="" prune="true"
-    local remote tmp tree kind reply
+    local remote tmp tree kind reply head
     while [ $# -gt 0 ]; do
         case "$1" in
             --adopt)    adopt=1 ;;
@@ -5281,6 +5324,7 @@ cmd_sync_import() {
         die "could not clone $remote"
     fi
     kind=$(sync_detect_kind "${tmp}/repo")
+    head=$(git -C "${tmp}/repo" rev-parse HEAD 2>/dev/null) || head=""
     tree="${tmp}/tree"
     sync_materialize "${tmp}/repo" "$tree" "$kind"
     if [ -z "$(sync_existing_paths "$tree")" ]; then
@@ -5328,6 +5372,15 @@ cmd_sync_import() {
         SYNC_REMOTE="$remote"
         SYNC_KIND="$kind"
         sync_clone
+        # In step with the remote, unless someone pushed since the import read it
+        if [ "$(sync_git rev-parse HEAD 2>/dev/null)" = "$head" ]; then
+            sync_mark local
+            sync_mark pushed
+            sync_remember_held
+            sync_write_state
+        else
+            warn "$remote changed during the import — run 'ccs sync pull' to get the rest"
+        fi
         info "Adopted $remote as your sync remote"
     fi
 }
@@ -5500,6 +5553,7 @@ sync_auto_once() {
     sync_record_ignored
     sync_scan_secrets "$SYNC_DIR" 2>/dev/null || return 3
     sync_git add -A
+    sync_drop_unedited
     if [ -n "$(sync_git status --porcelain)" ]; then
         sync_git commit -q -m "ccs sync from $(uname -n 2>/dev/null || printf 'unknown')"
     fi

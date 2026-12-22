@@ -466,7 +466,12 @@ config.
   leaves nothing ahead
 - **A new machine is not a newer version.** `sync_never_synced` (remote has commits, no
   `sync-state` here) stops the automatic paths: the first launch with `auto on` used to publish a
-  bare `~/.claude` as the deletion of everything. The explicit `sync push` still replaces the remote
+  bare `~/.claude` as the deletion of everything. The explicit `sync push` still replaces the remote.
+  `sync_clone` drops `sync-state` for the same reason: a new clone is in step with nothing here
+- **Linked paths and the ccs config can be older than `HEAD`**, since an automatic restore leaves them
+  alone. `refs/ccs/held` is the tree of `~/.claude` right after a restore, and `sync_drop_unedited`
+  (automatic paths only) takes `HEAD`'s version of those that still match it. Without it the next
+  launch pushed the older version over the other machine's edit
 - **The SessionStart hook runs `sync pull` with `CCS_SYNC_BATCH=1`, which means `sync_auto_once`.** A
   plain mirror there threw away every edit made since the last push. Decided in `cmd_sync_pull`,
   not in the generated script, so hooks installed by an older ccs are fixed too

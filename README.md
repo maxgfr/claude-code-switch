@@ -911,7 +911,10 @@ ccs sync hooks on     # sync on Claude Code session start / end
 
 Both sync **both ways**: what you changed here is pushed, what another machine pushed is restored,
 so an edit made between two sessions is never lost. On a machine that has never synced they do
-nothing until you have run `ccs sync pull` (or `push`) once, and only one sync runs at a time.
+nothing until you have run `ccs sync pull` (or `push`) once — the same after a new `ccs sync init` —
+and only one sync runs at a time. No pull writes through a link (`CLAUDE.md` in your dotfiles, a
+linked skill), and only `ccs sync pull` merges the ccs config. When another machine changes one of
+these, the automatic sync leaves its version on the remote until you edit yours.
 
 `auto on` gets a five-second budget and can never stop Claude Code from starting: an unreachable
 remote, a conflicting history or a detected secret produces a warning and the launch continues.

@@ -4001,6 +4001,71 @@ assert_eq "a linked CLAUDE.md is pushed by content" "# global rules" \
     "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:CLAUDE.md)"
 "$CCS" sync pull >/dev/null 2>&1
 assert_eq "and a pull leaves it a link" "true" "$([ -L "$CLAUDE_HOME/CLAUDE.md" ] && echo true || echo false)"
+
+# The link keeps the older text after another machine's edit came in. That is no
+# edit of ours: the automatic sync must not put it back over theirs.
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir -p "$OTHER" "$TEST_CONFIG_DIR/bin"
+printf '#!/bin/sh\n' > "$TEST_CONFIG_DIR/bin/claude"
+chmod +x "$TEST_CONFIG_DIR/bin/claude"
+auto_launch() { PATH="$TEST_CONFIG_DIR/bin:$PATH" "$CCS" -p hi >/dev/null 2>&1; }
+remote_claude_md() { git -C "$TEST_CONFIG_DIR/remote.git" show "HEAD:CLAUDE.md"; }
+"$CCS" sync auto on >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf '# edited on B\n' > "$OTHER/.claude/CLAUDE.md"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+auto_launch
+auto_launch
+assert_eq "auto sync does not revert another machine's edit to a linked file" "# edited on B" "$(remote_claude_md)"
+printf '# edited here\n' > "$TEST_CONFIG_DIR/dotfiles/CLAUDE.md"
+auto_launch
+assert_eq "but publishes an edit made here" "# edited here" "$(remote_claude_md)"
+teardown
+
+# Same for the ccs config, which an automatic sync never merges back
+sync_setup
+make_claude_home
+sync_init_repo
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir -p "$OTHER" "$TEST_CONFIG_DIR/bin"
+printf '#!/bin/sh\n' > "$TEST_CONFIG_DIR/bin/claude"
+chmod +x "$TEST_CONFIG_DIR/bin/claude"
+"$CCS" config set _sync include_ccs true >/dev/null 2>&1
+"$CCS" sync push >/dev/null 2>&1
+"$CCS" sync auto on >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" config set _sync include_ccs true >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+HOME="$OTHER" "$CCS" config set zai model glm-from-b >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+auto_launch
+auto_launch
+assert_contains "auto sync does not revert another machine's ccs config" "model=glm-from-b" \
+    "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:ccs/config)"
+teardown
+
+# -- A new clone of the remote is in step with nothing --
+# `sync init` again kept the "already synced" state, so the next launch read what
+# another machine had added in the meantime as deletions, and published them.
+printf '\033[1m[regression: sync init again, and --adopt]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir -p "$OTHER" "$TEST_CONFIG_DIR/bin"
+printf '#!/bin/sh\n' > "$TEST_CONFIG_DIR/bin/claude"
+chmod +x "$TEST_CONFIG_DIR/bin/claude"
+HOME="$OTHER" "$CCS" sync import "$SYNC_REMOTE_URL" --adopt --yes >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync auto on >/dev/null 2>&1
+printf 'from B\n' > "$OTHER/.claude/commands/b.md"
+HOME="$OTHER" PATH="$TEST_CONFIG_DIR/bin:$PATH" "$CCS" -p hi >/dev/null 2>&1
+assert_contains "auto sync works right after import --adopt" "./commands/b.md" "$(remote_files)"
+sync_init_repo
+"$CCS" sync auto on >/dev/null 2>&1
+auto_launch
+assert_contains "init again does not delete another machine's file" "./commands/b.md" "$(remote_files)"
 teardown
 
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
