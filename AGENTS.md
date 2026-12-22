@@ -527,6 +527,14 @@ config.
   (`sync_recover`) before it stages anything. `sync import` writes one too, with `import` for a
   commit: there is nothing to finish from, so the files missing from `~/.claude` come back from the
   snapshot, its second line
+- **A restore merges the `.gitignore` files that keep something here** (`sync_save_rules`,
+  `sync_merge_rules`). A mirror pull put the remote's version back, without the `.env` rule added since:
+  the next push published the file, or the next pull deleted it. Three-way with `git merge-file
+  --union`, base `refs/ccs/pushed`, so a rule that another machine removed stays removed, and
+  `sync_warn_unignored` names what it uncovers. An import has no common base
+- **What the snapshot could not read is held** (`sync_not_saved`): deleted, it would be nowhere
+- The marker of a restore also has its mode and whether the ccs config was to be merged, lines 3 and
+  4: finished as a mirror, an additive pull deleted what it had been asked to keep
 - **What a restore sets aside is in `~/.claude/.ccs-restore`, with its list.** Links, `.git` folders
   and ignored files used to wait in a `mktemp -d` that nothing knew about after a kill. The list is
   written before the first move and followed by the next `sync_apply`: the `.gitignore` that would

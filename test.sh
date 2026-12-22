@@ -4435,6 +4435,102 @@ for f in 'a"b.md' 'a\b.md' "a${TAB}b.md"; do
 done
 teardown
 
+# -- A restore keeps the rules that keep files here --
+printf '\033[1m[regression: a restore and what is only here]\033[0m\n'
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    printf 'cache/\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+    "$CCS" sync push >/dev/null 2>&1
+    OTHER="$TEST_CONFIG_DIR/other-home"
+    mkdir "$OTHER"
+    HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+    HOME="$OTHER" "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+    printf 'cache/\n*.log\n' > "$OTHER/.claude/skills/demo/.gitignore"
+    HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+    # A rule that was not pushed yet, in a file that has changed on the remote
+    printf 'cache/\n.env\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+    printf 'mine\n' > "$CLAUDE_HOME/skills/demo/.env"
+    "$CCS" sync pull >/dev/null 2>&1
+    rules=$(cat "$CLAUDE_HOME/skills/demo/.gitignore")
+    assert_contains "$kind: a pull keeps the rule that was added here" ".env" "$rules"
+    assert_contains "$kind: and takes the one of the other machine" "*.log" "$rules"
+    "$CCS" sync push >/dev/null 2>&1
+    "$CCS" sync pull >/dev/null 2>&1
+    assert_eq "$kind: the file survives the next push and pull" "mine" "$(cat "$CLAUDE_HOME/skills/demo/.env" 2>/dev/null)"
+    assert_eq "$kind: and was not published" "" \
+        "$(git -C "$TEST_CONFIG_DIR/remote.git" log --all --name-only --format= | grep 'env$' || true)"
+    # Taking a rule away is a change like any other
+    HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+    printf '*.log\n' > "$OTHER/.claude/skills/demo/.gitignore"
+    HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+    out=$("$CCS" sync pull 2>&1)
+    assert_eq "$kind: a rule that another machine removed is gone" "*.log" "$(cat "$CLAUDE_HOME/skills/demo/.gitignore")"
+    assert_contains "$kind: and the pull names what the next push publishes" "        skills/demo/.env" "$out"
+    teardown
+done
+
+# What cannot be read is in no snapshot, and a dead link has no content
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+if [ "$(id -u)" -ne 0 ]; then
+    printf 'mine\n' > "$CLAUDE_HOME/skills/demo/locked"
+    chmod 000 "$CLAUDE_HOME/skills/demo/locked"
+    "$CCS" sync pull >/dev/null 2>&1
+    chmod 600 "$CLAUDE_HOME/skills/demo/locked" 2>/dev/null || true
+    assert_eq "a pull does not delete a file it could not save" "mine" "$(cat "$CLAUDE_HOME/skills/demo/locked" 2>/dev/null)"
+fi
+ln -s /nowhere/at/all "$CLAUDE_HOME/commands/dead"
+"$CCS" sync pull >/dev/null 2>&1
+assert_contains "a dead link is in the snapshot" "/nowhere/at/all" \
+    "$(readlink "$TEST_CONFIG_DIR"/.claude-provider/sync-backup/*/commands/dead)"
+
+# Killed, a restore ends as it was asked for, and an import gets the hooks back
+printf 'only here\n' > "$CLAUDE_HOME/commands/local.md"
+"$CCS" notify on >/dev/null 2>&1
+assert_contains "the ccs hooks are there" "notify.sh" "$(cat "$CLAUDE_HOME/settings.json")"
+mkdir "$TEST_CONFIG_DIR/kill"
+cat > "$TEST_CONFIG_DIR/kill/tar" <<SHIM
+#!/bin/sh
+case "\$1:\$PWD" in
+    -xf:*/.claude)
+        "$(command -v tar)" "\$@"
+        if grep -q theirs settings.json; then kill -9 "\$(cat "$TEST_CONFIG_DIR/kill/pid")"; fi
+        exit ;;
+esac
+exec "$(command -v tar)" "\$@"
+SHIM
+chmod +x "$TEST_CONFIG_DIR/kill/tar"
+killed() {
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    ( PATH="$TEST_CONFIG_DIR/kill:$PATH" sh -c 'echo $$ > "$1"; shift; exec "$@"' - \
+        "$TEST_CONFIG_DIR/kill/pid" "$CCS" "$@" >/dev/null 2>&1 ) 2>/dev/null || true
+    sleep 1
+}
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir "$OTHER"
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf '{"model":"theirs"}\n' > "$OTHER/.claude/settings.json"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+killed sync pull --additive
+assert_not_contains "a killed pull leaves them out" "notify.sh" "$(cat "$CLAUDE_HOME/settings.json")"
+"$CCS" sync push >/dev/null 2>&1
+assert_contains "the next sync puts the hooks back" "notify.sh" "$(cat "$CLAUDE_HOME/settings.json")"
+assert_eq "and an additive pull does not end as a mirror" "only here" "$(cat "$CLAUDE_HOME/commands/local.md" 2>/dev/null)"
+printf '{"model":"mine"}\n' > "$CLAUDE_HOME/settings.json"
+"$CCS" notify on >/dev/null 2>&1
+killed sync import "$SYNC_REMOTE_URL" --yes
+assert_not_contains "a killed import leaves them out" "notify.sh" "$(cat "$CLAUDE_HOME/settings.json")"
+"$CCS" sync push >/dev/null 2>&1
+assert_contains "and the next sync puts them back" "notify.sh" "$(cat "$CLAUDE_HOME/settings.json")"
+teardown
+
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
 SKILL="$(dirname "$CCS")/skills/claude-code-switch/SKILL.md"

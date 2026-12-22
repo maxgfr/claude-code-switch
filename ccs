@@ -5047,7 +5047,8 @@ sync_restore() {
     sync_rewrite_home "$tree" show
     sync_git rev-parse HEAD > "$SYNC_CRITICAL_FILE" 2>/dev/null || true
     sync_backup_claude
-    printf '%s\n' "$SYNC_LAST_BACKUP" >> "$SYNC_CRITICAL_FILE" 2>/dev/null || true
+    printf '%s\n%s\n%s\n' "$SYNC_LAST_BACKUP" "$prune" "${SYNC_MERGE_CCS:-}" \
+        >> "$SYNC_CRITICAL_FILE" 2>/dev/null || true
     sync_apply "$tree" "$prune"
     sync_reattach_ccs_hooks
     if [ -n "${SYNC_MERGE_CCS:-}" ] && [ "${SYNC_INCLUDE_CCS:-}" = "true" ]; then
@@ -5055,9 +5056,29 @@ sync_restore() {
     fi
     sync_mark local
     sync_remember_held
+    sync_warn_unignored
     rm -f "$SYNC_CRITICAL_FILE" 2>/dev/null || true
     rm -rf "$tree"
     return 0
+}
+
+# Files that a rule kept here until this restore, which took the rule away: that
+# is what another machine asked for, but it will publish them
+sync_warn_unignored() {
+    local p list
+    list=$(printf '%s\n' "${SYNC_HELD:-}" | CCS_IGNORED="${SYNC_IGNORED:-}" awk '
+        BEGIN { n = split(ENVIRON["CCS_IGNORED"], top, "\n") }
+        $0 == "" || /(^|\/)(\.git|node_modules)$/ { next }
+        { for (i = 1; i <= n; i++) if (index($0 "/", top[i] "/") == 1 || index(top[i] "/", $0 "/") == 1) next
+          print }' | while IFS= read -r p; do
+            case " $SYNC_SKIP " in (*" $p "*) continue ;; esac
+            if [ -f "${CLAUDE_DIR}/${p}" ] || [ -d "${CLAUDE_DIR}/${p}" ]; then
+                [ -L "${CLAUDE_DIR}/${p}" ] || [ ! -r "${CLAUDE_DIR}/${p}" ] || printf '%s\n' "$p"
+            fi
+        done)
+    [ -n "$list" ] || return 0
+    warn "the .gitignore that came with this restore does not exclude these any more — the next push backs them up:"
+    sync_print_list "$list" >&2
 }
 
 # An automatic restore leaves linked paths and the ccs config as they are here,
@@ -5107,12 +5128,17 @@ sync_prune_mode() {
 
 # Finish a restore that was killed halfway
 sync_recover() {
-    local sha snap
+    local sha snap prune
     [ -f "$SYNC_CRITICAL_FILE" ] || return 0
     sha=$(sed -n 1p "$SYNC_CRITICAL_FILE" 2>/dev/null) || sha=""
     snap=$(sed -n 2p "$SYNC_CRITICAL_FILE" 2>/dev/null) || snap=""
     if [ -n "$sha" ] && [ "$sha" != "import" ] && sync_git reset --hard --quiet "$sha" 2>/dev/null; then
-        sync_restore "$(sync_prune_mode)"
+        # The way it was asked for: an additive one must not end as a mirror
+        prune=$(sed -n 3p "$SYNC_CRITICAL_FILE" 2>/dev/null) || prune=""
+        [ -n "$prune" ] || prune=$(sync_prune_mode)
+        SYNC_MERGE_CCS=$(sed -n 4p "$SYNC_CRITICAL_FILE" 2>/dev/null) || SYNC_MERGE_CCS=""
+        sync_restore "$prune"
+        SYNC_MERGE_CCS=""
     elif [ -n "$snap" ] && [ -d "$snap" ]; then
         sync_refill "$snap"
     fi
@@ -5132,6 +5158,7 @@ sync_refill() {
     done
     sync_backup_claude
     sync_apply "$tree" false
+    sync_reattach_ccs_hooks
     rm -rf "$tree"
     note "A restore was interrupted — the files it had removed are back in $CLAUDE_DIR"
 }
@@ -5212,12 +5239,34 @@ sync_backup_claude() {
     done
     paths=$(sync_existing_paths "$CLAUDE_DIR")
     SYNC_LAST_BACKUP=""
+    SYNC_UNSAVED=""
     [ -n "$paths" ] || return 0
     mkdir -p "$dest"
     # shellcheck disable=SC2086  # deliberate: $paths is a whitespace-separated list
     sync_copy_tree "$CLAUDE_DIR" "$dest" $paths
     SYNC_LAST_BACKUP="$dest"
+    # shellcheck disable=SC2086
+    SYNC_UNSAVED=$(sync_not_saved "$dest" $paths)
     return 0
+}
+
+# sync_not_saved <snapshot> <paths...> — what the snapshot could not take, since
+# it is not readable. A restore must leave it alone: it would be nowhere else.
+# A dead link has no content to copy, so it is kept as a link.
+sync_not_saved() {
+    local dest="$1" f
+    shift
+    ( cd "$CLAUDE_DIR" && find "$@" \( -name .git -o -name node_modules \) -prune -o -print 2>/dev/null || true ) \
+        | while IFS= read -r f; do
+            if [ -L "${CLAUDE_DIR}/${f}" ]; then
+                [ -e "${CLAUDE_DIR}/${f}" ] || [ -e "${dest}/${f}" ] \
+                    || cp -RP "${CLAUDE_DIR}/${f}" "${dest}/${f}" 2>/dev/null || true
+            elif [ -d "${CLAUDE_DIR}/${f}" ]; then
+                { [ -r "${CLAUDE_DIR}/${f}" ] && [ -x "${CLAUDE_DIR}/${f}" ]; } || printf '%s\n' "$f"
+            elif [ -f "${CLAUDE_DIR}/${f}" ] && [ ! -e "${dest}/${f}" ]; then
+                printf '%s\n' "$f"
+            fi
+        done
 }
 
 # Every allow-listed path, or entry of an allow-listed directory, that is a
@@ -5261,6 +5310,7 @@ sync_held_unignored() {
     for p in $SYNC_SKIP; do
         printf '%s\n' "$p"
     done
+    printf '%s\n' "${SYNC_UNSAVED:-}"
     sync_links
     for p in $SYNC_PATHS; do
         if [ -d "${CLAUDE_DIR}/${p}" ] && [ ! -L "${CLAUDE_DIR}/${p}" ]; then
@@ -5307,6 +5357,54 @@ EOF
     return 0
 }
 
+# sync_save_rules <tree> <held paths> — keep the .gitignore files of ~/.claude
+# that differ from the ones about to replace them, and have a held path below.
+# From the snapshot; a file saved by a restore that was killed stays, unless it
+# has been edited since.
+sync_save_rules() {
+    local tree="$1" held="$2" p dir to
+    [ -n "${SYNC_LAST_BACKUP:-}" ] || return 0
+    # On a disk where case does not matter, .GITIGNORE is one too
+    ( cd "$SYNC_LAST_BACKUP" && find . -type f -name '.[gG][iI][tT][iI][gG][nN][oO][rR][eE]' ) \
+        | sed 's|^\./||' | while IFS= read -r p; do
+            dir=$(dirname "$p")
+            [ -f "${SYNC_LAST_BACKUP}/${dir}/.gitignore" ] || continue
+            ! cmp -s "${SYNC_LAST_BACKUP}/${p}" "${tree}/${p}" || continue
+            printf '%s\n' "$held" | CCS_P="${dir}/" awk '
+                BEGIN { rc = 1 } index($0, ENVIRON["CCS_P"]) == 1 { rc = 0 } END { exit rc }' || continue
+            to="${SYNC_KEEP_DIR}/rules/${p}"
+            mkdir -p "$(dirname "$to")" && cp "${SYNC_LAST_BACKUP}/${p}" "$to" || return 1
+        done
+}
+
+# sync_merge_rules <tree> — the rules that were added here and never pushed say
+# why files stay here. Without them the next push publishes those files, and the
+# next pull deletes them. So they are added to what the remote has. A rule that
+# another machine removed stays removed: the base is what was last in step.
+sync_merge_rules() {
+    local tree="$1" p name base
+    [ -d "${SYNC_KEEP_DIR}/rules" ] || return 0
+    base=$(mktemp -d)
+    ( cd "${SYNC_KEEP_DIR}/rules" && find . -type f ) | sed 's|^\./||' | while IFS= read -r p; do
+        # The whole skill goes to the snapshot, and what it held with it
+        case "$p" in
+            */*/*) [ -d "${tree}/$(printf '%s' "$p" | cut -d/ -f1,2)" ] || continue ;;
+        esac
+        name="$p"
+        [ "$SYNC_KIND" != "gist" ] || name=$(printf '%s' "$p" | sed 's/%/%25/g; s#/#%2F#g')
+        : > "${base}/base"
+        [ -n "${SYNC_FOREIGN:-}" ] \
+            || sync_git cat-file blob "refs/ccs/pushed:${name}" > "${base}/base" 2>/dev/null || true
+        : > "${base}/theirs"
+        [ ! -f "${tree}/${p}" ] || cat "${tree}/${p}" > "${base}/theirs"
+        git merge-file -p --union "${SYNC_KEEP_DIR}/rules/${p}" "${base}/base" "${base}/theirs" \
+            > "${base}/merged" || exit 1
+        ! cmp -s "${base}/merged" "${base}/theirs" || continue
+        { mkdir -p "$(dirname "${tree}/${p}")" && cat "${base}/merged" > "${tree}/${p}"; } || exit 1
+    done || { rm -rf "$base"; return 1; }
+    rm -rf "$base"
+}
+
 # sync_apply <tree> <prune> — the only function that writes into ~/.claude
 sync_apply() {
     local tree="$1" prune="$2" p held before=""
@@ -5323,9 +5421,12 @@ sync_apply() {
     held=$(sync_held_paths) \
         || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was restored"
     held=$(printf '%s\n%s\n' "$before" "$held" | sed '/^$/d' | sync_topmost)
-    { mkdir -p "${SYNC_KEEP_DIR}/files" && printf '%s\n' "$held" > "${SYNC_KEEP_DIR}/list.new" \
+    SYNC_HELD="$held"
+    { mkdir -p "${SYNC_KEEP_DIR}/files" && sync_save_rules "$tree" "$held" && printf '%s\n' "$held" > "${SYNC_KEEP_DIR}/list.new" \
         && mv "${SYNC_KEEP_DIR}/list.new" "${SYNC_KEEP_DIR}/list"; } \
         || die "cannot write to $CLAUDE_DIR — nothing was restored"
+    sync_merge_rules "$tree" \
+        || die "cannot merge the .gitignore files of $CLAUDE_DIR — nothing was restored"
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         rm -rf "${tree:?}/${p}"
@@ -5717,6 +5818,7 @@ cmd_sync_import() {
     sync_recover
     sync_backup_claude
     printf 'import\n%s\n' "$SYNC_LAST_BACKUP" > "$SYNC_CRITICAL_FILE"
+    SYNC_FOREIGN=1
     sync_apply "$tree" "$prune"
     sync_reattach_ccs_hooks
     if [ -n "$with_ccs" ]; then

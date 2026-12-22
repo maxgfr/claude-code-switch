@@ -900,7 +900,8 @@ A pull **mirrors** the remote: a file deleted there is deleted here. `--additive
 `prune=false`) only ever adds. Either way `~/.claude` is snapshotted into
 `~/.claude-provider/sync-backup/<timestamp>/` before a single byte is written, and
 `ccs sync pull --dry-run` shows the change first. If a restore is killed halfway, the next sync
-completes it before anything else.
+completes it before anything else. A rule you added to a `.gitignore` and did not push yet is kept,
+added to the remote's version: without it the files it keeps here would go out with the next push.
 
 Two machines can push in turn: a push folds the other one's changes in and never undoes them. When
 both changed the same lines, `push` refuses; `ccs sync pull` then takes the remote's version and
