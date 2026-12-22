@@ -3774,6 +3774,74 @@ rm "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
 rm -rf "$NM_DIR"
 teardown
 
+# -- A restore killed halfway loses nothing --
+# Links, .git folders and ignored files were set aside in a temporary folder that
+# nothing knew about after a kill; an import left no trace at all of being cut.
+printf '\033[1m[regression: a restore killed halfway]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+TOOL="$CLAUDE_HOME/skills/tool"
+mkdir -p "$TOOL" "$TEST_CONFIG_DIR/linked" "$TEST_CONFIG_DIR/kill"
+printf 'the tool\n' > "$TOOL/SKILL.md"
+printf '.env\n' > "$TOOL/.gitignore"
+printf 'PIN=1234\n' > "$TOOL/.env"
+( cd "$TOOL" && git init -q -b main . && git add -A &&
+  git -c user.email=t@t -c user.name=t commit -qm "local work" ) >/dev/null 2>&1
+printf 'linked\n' > "$TEST_CONFIG_DIR/linked/SKILL.md"
+ln -s "$TEST_CONFIG_DIR/linked" "$CLAUDE_HOME/skills/linked"
+"$CCS" sync push >/dev/null 2>&1
+# Dies like a machine that is switched off, when it extracts skills/
+REAL_TAR=$(command -v tar)
+cat > "$TEST_CONFIG_DIR/kill/tar" <<SHIM
+#!/bin/sh
+case "\$1:\$PWD" in
+    -xf:*/.claude)
+        if [ -e "\$PWD/commands" ] && [ ! -e "\$PWD/skills" ]; then
+            kill -9 "\$(cat "$TEST_CONFIG_DIR/kill/pid")"
+            exit 1
+        fi ;;
+esac
+exec "$REAL_TAR" "\$@"
+SHIM
+chmod +x "$TEST_CONFIG_DIR/kill/tar"
+killed() {
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    ( PATH="$TEST_CONFIG_DIR/kill:$PATH" sh -c 'echo $$ > "$1"; shift; exec "$@"' - \
+        "$TEST_CONFIG_DIR/kill/pid" "$CCS" "$@" >/dev/null 2>&1 ) 2>/dev/null || true
+    sleep 1
+}
+whole() {
+    assert_eq "$1: the link is back" "$TEST_CONFIG_DIR/linked" "$(readlink "$CLAUDE_HOME/skills/linked" 2>/dev/null)"
+    assert_eq "$1: the ignored file" "PIN=1234" "$(cat "$TOOL/.env" 2>/dev/null)"
+    assert_contains "$1: the history of a checkout" "local work" "$(git -C "$TOOL" log --format=%s 2>&1)"
+    assert_eq "$1: and the skill" "the tool" "$(cat "$TOOL/SKILL.md" 2>/dev/null)"
+    files=$(remote_files)
+    assert_contains "$1: nothing is published as deleted" "./skills/tool/SKILL.md" "$files"
+    assert_not_contains "$1: nor the ignored file published" ".env" "$files"
+    assert_eq "$1: no leftovers" "" "$(find "$CLAUDE_HOME" -name '.ccs-restore')"
+}
+killed sync pull
+assert_eq "the pull was cut in the middle" "false" "$([ -L "$CLAUDE_HOME/skills/linked" ] && echo true || echo false)"
+killed sync push
+"$CCS" sync push >/dev/null 2>&1
+whole "a push after two cuts"
+killed sync pull
+"$CCS" sync pull >/dev/null 2>&1
+whole "a pull after a cut"
+# An import has no commit to finish from: what it had removed comes back
+mkdir -p "$TEST_CONFIG_DIR/theirs/commands" "$TEST_CONFIG_DIR/theirs/skills/new"
+printf 'theirs\n' > "$TEST_CONFIG_DIR/theirs/commands/theirs.md"
+printf 'theirs\n' > "$TEST_CONFIG_DIR/theirs/skills/new/SKILL.md"
+( cd "$TEST_CONFIG_DIR/theirs" && git init -q -b main . && git add -A &&
+  git -c user.email=t@t -c user.name=t commit -qm x ) >/dev/null 2>&1
+killed sync import "file://$TEST_CONFIG_DIR/theirs" --yes
+assert_eq "the import was cut in the middle" "false" "$([ -L "$CLAUDE_HOME/skills/linked" ] && echo true || echo false)"
+"$CCS" sync push >/dev/null 2>&1
+whole "a push after an import cut"
+assert_eq "with what the import had brought" "theirs" "$(cat "$CLAUDE_HOME/commands/theirs.md" 2>/dev/null)"
+teardown
+
 # -- Files a .gitignore excludes stay on this machine --
 # `git add -A` skipped them without a word and the next mirror pull deleted
 # them. `git add -f` then published the .env a skill ignores on purpose. They

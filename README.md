@@ -893,7 +893,8 @@ have. Pushing uses your existing git credentials (SSH key or the `gh` credential
 A pull **mirrors** the remote: a file deleted there is deleted here. `--additive` (or
 `prune=false`) only ever adds. Either way `~/.claude` is snapshotted into
 `~/.claude-provider/sync-backup/<timestamp>/` before a single byte is written, and
-`ccs sync pull --dry-run` shows the change first.
+`ccs sync pull --dry-run` shows the change first. If a restore is killed halfway, the next sync
+completes it before anything else.
 
 Two machines can push in turn: a push folds the other one's changes in and never undoes them. When
 both changed the same lines, `push` refuses; `ccs sync pull` then takes the remote's version and

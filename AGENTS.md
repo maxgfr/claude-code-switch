@@ -506,7 +506,14 @@ config.
   the commit it restores to `$SYNC_CRITICAL_FILE` for the duration of the rewrite and
   `sync_run_bounded` waits rather than kills while it exists, up to a ceiling twelve times the
   budget. A marker left by a run that was killed anyway makes the next sync finish that restore
-  (`sync_recover`) before it stages anything
+  (`sync_recover`) before it stages anything. `sync import` writes one too, with `import` for a
+  commit: there is nothing to finish from, so the files missing from `~/.claude` come back from the
+  snapshot, its second line
+- **What a restore sets aside is in `~/.claude/.ccs-restore`, with its list.** Links, `.git` folders
+  and ignored files used to wait in a `mktemp -d` that nothing knew about after a kill. The list is
+  written before the first move and followed by the next `sync_apply`: the `.gitignore` that would
+  put a `.env` on it again may be gone. In `~/.claude` because a rename within one file system
+  cannot be cut in two
 - **Nested launches skip the auto sync.** `sync_auto_launch` returns at once when `is_nested`:
   the session that started ccs synced at its own launch, and parallel children raced on one
   working copy — the timeout branch's `rm -f .git/index.lock` could remove a sibling's live lock.

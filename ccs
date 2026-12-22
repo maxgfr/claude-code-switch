@@ -83,6 +83,10 @@ SYNC_STATE_FILE="${CONFIG_DIR}/sync-state"
 # Exists only while an automatic sync is rewriting ~/.claude. The watchdog
 # refuses to kill the run while it does.
 SYNC_CRITICAL_FILE="${CONFIG_DIR}/sync-critical"
+# What a restore sets aside for its duration (links, .git folders, ignored files)
+# and the list of it. In ~/.claude so that each move is a rename: a file is in
+# one place or the other, never half in both, whenever the run is killed.
+SYNC_KEEP_DIR="${CLAUDE_DIR}/.ccs-restore"
 # Held by whoever uses the working copy: a directory, since mkdir is atomic,
 # with the owner's pid and start time inside, so that a lock left by a dead
 # process is taken over even when another one has its number now.
@@ -4791,8 +4795,9 @@ sync_lock_or_die() {
 # sync_restore <prune> — ~/.claude becomes what HEAD holds.
 # sync_apply removes an allow-listed path before extracting it, so an
 # interruption in here leaves part of the config missing. The marker names the
-# commit being restored: the watchdog waits while it exists, and the next sync
-# finishes that restore instead of publishing the gaps (see sync_recover).
+# commit being restored and the snapshot taken before: the watchdog waits while
+# it exists, and the next sync finishes that restore instead of publishing the
+# gaps (see sync_recover).
 sync_restore() {
     local prune="$1" tree
     tree=$(mktemp -d)
@@ -4800,6 +4805,7 @@ sync_restore() {
     sync_rewrite_home "$tree" show
     sync_git rev-parse HEAD > "$SYNC_CRITICAL_FILE" 2>/dev/null || true
     sync_backup_claude
+    printf '%s\n' "$SYNC_LAST_BACKUP" >> "$SYNC_CRITICAL_FILE" 2>/dev/null || true
     sync_apply "$tree" "$prune"
     sync_reattach_ccs_hooks
     if [ -n "${SYNC_MERGE_CCS:-}" ] && [ "${SYNC_INCLUDE_CCS:-}" = "true" ]; then
@@ -4857,14 +4863,33 @@ sync_prune_mode() {
 
 # Finish a restore that was killed halfway
 sync_recover() {
-    local sha
+    local sha snap
     [ -f "$SYNC_CRITICAL_FILE" ] || return 0
-    sha=$(cat "$SYNC_CRITICAL_FILE" 2>/dev/null) || sha=""
-    if [ -n "$sha" ] && sync_git reset --hard --quiet "$sha" 2>/dev/null; then
+    sha=$(sed -n 1p "$SYNC_CRITICAL_FILE" 2>/dev/null) || sha=""
+    snap=$(sed -n 2p "$SYNC_CRITICAL_FILE" 2>/dev/null) || snap=""
+    if [ -n "$sha" ] && [ "$sha" != "import" ] && sync_git reset --hard --quiet "$sha" 2>/dev/null; then
         sync_restore "$(sync_prune_mode)"
+    elif [ -n "$snap" ] && [ -d "$snap" ]; then
+        sync_refill "$snap"
     fi
     rm -f "$SYNC_CRITICAL_FILE" 2>/dev/null || true
     return 0
+}
+
+# sync_refill <snapshot> — what was restored is not at hand any more, an import
+# for one: put back the files that are missing from ~/.claude, change no other.
+sync_refill() {
+    local snap="$1" tree f
+    tree=$(mktemp -d)
+    # shellcheck disable=SC2046  # deliberate: a whitespace-separated list
+    sync_copy_tree "$snap" "$tree" $(sync_existing_paths "$snap")
+    ( cd "$tree" && find . -type f ) | while IFS= read -r f; do
+        if [ -e "${CLAUDE_DIR}/${f}" ]; then rm -f "${tree}/${f}"; fi
+    done
+    sync_backup_claude
+    sync_apply "$tree" false
+    rm -rf "$tree"
+    note "A restore was interrupted — the files it had removed are back in $CLAUDE_DIR"
 }
 
 # 0 = up to date, 1 = remote unreachable, 2 = histories conflict
@@ -4997,22 +5022,70 @@ sync_held_unignored() {
     done
 }
 
+# sync_put_back <list> [last] — return to ~/.claude what a restore set aside
+sync_put_back() {
+    local list="$1" last="${2:-}" p gone from="${SYNC_KEEP_DIR}/files"
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        [ -e "${from}/${p}" ] || [ -L "${from}/${p}" ] || continue
+        # The remote deleted the skill this belongs to: no empty shell of it
+        # here, but the snapshot has everything else, so this goes there
+        case "$p" in
+            */.git|*/node_modules) gone=$(dirname "$p") ;;
+            *) gone=$(printf '%s' "$p" | cut -d/ -f1,2) ;;
+        esac
+        if [ -n "$last" ] && [ "$gone" != "$p" ] && [ ! -d "${CLAUDE_DIR}/${gone}" ] \
+            && [ -n "${SYNC_LAST_BACKUP:-}" ]; then
+            if [ -e "${SYNC_LAST_BACKUP}/${p}" ]; then
+                rm -rf "${from:?}/${p}"
+            else
+                mkdir -p "$(dirname "${SYNC_LAST_BACKUP}/${p}")"
+                mv "${from}/${p}" "${SYNC_LAST_BACKUP}/${p}"
+            fi
+            continue
+        fi
+        # Made again since the interruption: that one stays, this one is kept too
+        if [ -z "$last" ] && [ -n "${SYNC_LAST_BACKUP:-}" ] \
+            && { [ -e "${CLAUDE_DIR}/${p}" ] || [ -L "${CLAUDE_DIR}/${p}" ]; }; then
+            mkdir -p "$(dirname "${SYNC_LAST_BACKUP}/${p}")"
+            mv "${from}/${p}" "${SYNC_LAST_BACKUP}/${p}.set-aside"
+            continue
+        fi
+        mkdir -p "$(dirname "${CLAUDE_DIR}/${p}")"
+        rm -rf "${CLAUDE_DIR:?}/${p}"
+        mv "${from}/${p}" "${CLAUDE_DIR}/${p}"
+    done <<EOF
+$list
+EOF
+    return 0
+}
+
 # sync_apply <tree> <prune> — the only function that writes into ~/.claude
 sync_apply() {
-    local tree="$1" prune="$2" p keep held gone
+    local tree="$1" prune="$2" p held before=""
     mkdir -p "$CLAUDE_DIR"
     # Held paths never come from the remote (an older ccs may have pushed them,
     # and extracting into a linked directory fails). On a mirror restore the
     # local ones are moved aside, since their parent is about to be deleted.
+    # Those of a restore that was killed come back first, and stay on the list:
+    # the .gitignore that says why a .env is held may be gone from ~/.claude.
+    if [ -f "${SYNC_KEEP_DIR}/list" ]; then
+        before=$(cat "${SYNC_KEEP_DIR}/list")
+        sync_put_back "$before"
+    fi
     held=$(sync_held_paths) \
         || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was restored"
-    keep=$(mktemp -d)
+    held=$(printf '%s\n%s\n' "$before" "$held" | sed '/^$/d' | sync_topmost)
+    { mkdir -p "${SYNC_KEEP_DIR}/files" && printf '%s\n' "$held" > "${SYNC_KEEP_DIR}/list.new" \
+        && mv "${SYNC_KEEP_DIR}/list.new" "${SYNC_KEEP_DIR}/list"; } \
+        || die "cannot write to $CLAUDE_DIR — nothing was restored"
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         rm -rf "${tree:?}/${p}"
         if [ "$prune" = "true" ] && { [ -e "${CLAUDE_DIR}/${p}" ] || [ -L "${CLAUDE_DIR}/${p}" ]; }; then
-            mkdir -p "$(dirname "${keep}/${p}")"
-            mv "${CLAUDE_DIR}/${p}" "${keep}/${p}"
+            mkdir -p "$(dirname "${SYNC_KEEP_DIR}/files/${p}")"
+            mv "${CLAUDE_DIR}/${p}" "${SYNC_KEEP_DIR}/files/${p}" \
+                || die "could not set ${CLAUDE_DIR}/${p} aside — the restore stopped, run it again"
         fi
     done <<EOF
 $held
@@ -5035,28 +5108,12 @@ EOF
             rm -rf "${CLAUDE_DIR:?}/${p}"
         fi
     done
-    while IFS= read -r p; do
-        [ -n "$p" ] || continue
-        if [ -e "${keep}/${p}" ] || [ -L "${keep}/${p}" ]; then
-            # The remote deleted the skill this belongs to: no empty shell of it
-            # here, but the snapshot has everything else, so this goes there
-            case "$p" in
-                */.git|*/node_modules) gone=$(dirname "$p") ;;
-                *) gone=$(printf '%s' "$p" | cut -d/ -f1,2) ;;
-            esac
-            if [ "$gone" != "$p" ] && [ ! -d "${CLAUDE_DIR}/${gone}" ] \
-                && [ -d "${SYNC_LAST_BACKUP:-/nonexistent}/${gone}" ]; then
-                [ -e "${SYNC_LAST_BACKUP}/${p}" ] || mv "${keep}/${p}" "${SYNC_LAST_BACKUP}/${p}"
-                continue
-            fi
-            mkdir -p "$(dirname "${CLAUDE_DIR}/${p}")"
-            rm -rf "${CLAUDE_DIR:?}/${p}"
-            mv "${keep}/${p}" "${CLAUDE_DIR}/${p}"
-        fi
-    done <<EOF
-$held
-EOF
-    rm -rf "$keep"
+    sync_put_back "$held" last
+    if [ -n "$(find "${SYNC_KEEP_DIR}/files" ! -type d 2>/dev/null | head -n 1)" ]; then
+        warn "some files could not be put back — they are in ${SYNC_KEEP_DIR}/files, and the next sync tries again"
+        return 0
+    fi
+    rm -rf "$SYNC_KEEP_DIR"
     return 0
 }
 
@@ -5302,6 +5359,7 @@ cmd_sync_pull() {
         return 0
     fi
     sync_ensure_worktree
+    [ -n "$dry" ] || sync_recover
     # The working copy is a pure mirror; drop leftovers from an interrupted push
     sync_git reset --hard --quiet HEAD >/dev/null 2>&1 || true
     sync_git clean -fdxq >/dev/null 2>&1 || true
@@ -5409,12 +5467,16 @@ cmd_sync_import() {
         fi
     fi
 
+    sync_lock_or_die
+    sync_recover
     sync_backup_claude
+    printf 'import\n%s\n' "$SYNC_LAST_BACKUP" > "$SYNC_CRITICAL_FILE"
     sync_apply "$tree" "$prune"
     sync_reattach_ccs_hooks
     if [ -n "$with_ccs" ]; then
         sync_merge_ccs_config "$tree" foreign
     fi
+    rm -f "$SYNC_CRITICAL_FILE"
     rm -rf "$tmp"
 
     info "Imported into $CLAUDE_DIR"
