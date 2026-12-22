@@ -4587,6 +4587,118 @@ rm "$CLAUDE_HOME/skills/demo/real.md"
 assert_exit "the examples alone are pushed" "0" "$CCS" sync push
 teardown
 
+# -- Two invariants, on random histories --
+# Nothing that git excludes at the time of a push reaches any commit of the
+# remote, and no file that was never on the remote is lost by a restore: it is in
+# ~/.claude or in a snapshot. Every file has one line of its own, so a file is
+# followed by content. Two machines, both kinds of storage, rules at every level,
+# pushes that are refused and restores that are killed. The history follows from
+# the seed: CCS_SYNC_SEEDS="7 8 9" sh test.sh tries others.
+rnd() { SEED=$(((SEED * 1103515245 + 12345) % 2147483648)); RND=$((SEED / 65536 % $1)); }
+one_of() { rnd $#; shift "$RND"; ONE="$1"; }
+remote_lines() {
+    git -C "$TEST_CONFIG_DIR/remote.git" log --all -p --format= --no-renames 2>/dev/null \
+        | sed -n 's/^+\(line [0-9]*\)$/\1/p' | sort -u
+}
+# What git says about a machine, asked of a plain repository made of its files
+excluded_lines() {
+    rm -rf "$TEST_CONFIG_DIR/oracle"
+    mkdir "$TEST_CONFIG_DIR/oracle"
+    ( cd "$M/.claude" && tar -cf - . ) | ( cd "$TEST_CONFIG_DIR/oracle" && tar -xf - )
+    rm -rf "$TEST_CONFIG_DIR/oracle/.ccs-restore"
+    ( cd "$TEST_CONFIG_DIR/oracle" && git init -q . \
+        && git ls-files -o -i --exclude-standard -z | xargs -0 cat 2>/dev/null ) | grep '^line ' | sort -u
+}
+sync_random() {
+    local seed="$1" steps="$2" kind="$3" n=0 op f before log real_tar
+    SEED="$seed"
+    sync_setup
+    A="$TEST_CONFIG_DIR"; B="$TEST_CONFIG_DIR/b"
+    log="$TEST_CONFIG_DIR/log"
+    real_tar=$(command -v tar)
+    mkdir "$B" "$TEST_CONFIG_DIR/bin"
+    cp "$STUB_DIR/gitconfig" "$TEST_CONFIG_DIR/gitconfig"
+    export GIT_CONFIG_GLOBAL="$TEST_CONFIG_DIR/gitconfig"
+    git config --global core.excludesFile "$TEST_CONFIG_DIR/global"
+    # The n-th tar of a restore never comes back
+    cat > "$TEST_CONFIG_DIR/bin/tar" <<'SHIM'
+#!/bin/sh
+echo >> "$TAR_CALLS"
+if [ "$(wc -l < "$TAR_CALLS")" -eq "$KILL_AT" ]; then kill -9 "$CCS_PID"; exit 1; fi
+exec "$REAL_TAR" "$@"
+SHIM
+    chmod +x "$TEST_CONFIG_DIR/bin/tar"
+    for M in "$A" "$B"; do
+        mkdir -p "$M/.claude/commands"
+        printf 'line 0\n' > "$M/.claude/CLAUDE.md"
+        HOME="$M" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+        HOME="$M" "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    done
+    BAD=""
+    while [ "$n" -lt "$steps" ] && [ -z "$BAD" ]; do
+        n=$((n + 1))
+        one_of "$A" "$B"; M="$ONE"
+        C="$M/.claude"
+        one_of write write write write rule rule delete push push push pull pull additive auto refused killed status; op="$ONE"
+        case "$op" in
+            write)
+                one_of skills/a skills/b skills/a/data commands; f="$ONE"
+                one_of .env a.log keep.log x.md Notes.md "é \"q\".md"; f="$f/$ONE"
+                mkdir -p "$C/$(dirname "$f")"; printf 'line %s\n' "$n" > "$C/$f" ;;
+            rule)
+                one_of "$C/skills/a/.gitignore" "$C/skills/b/.gitignore" "$C/skills/.gitignore" "$C/.gitignore" \
+                    "$C/skills/a/data/.gitignore" "$TEST_CONFIG_DIR/global"; f="$ONE"
+                mkdir -p "$(dirname "$f")"
+                one_of '.env' '*.log' 'data/' '!keep.log' 'x.md' '/*.md' none; op="$op $ONE"
+                if [ "$ONE" = none ]; then rm -f "$f"; else printf '%s\n' "$ONE" >> "$f"; fi ;;
+            delete)
+                one_of skills/a skills/b skills/a/data skills/a/.env skills/b/a.log commands/x.md; f="$ONE"
+                rm -rf "${C:?}/$f" ;;
+            *)
+                f=""
+                before=$(remote_lines)
+                excluded_lines > "$TEST_CONFIG_DIR/excluded"
+                printf '%s\n' "$before" > "$TEST_CONFIG_DIR/before"
+                find "$C" -name .ccs-restore -prune -o -type f -exec cat {} + | grep '^line ' | sort -u \
+                    | comm -23 - "$TEST_CONFIG_DIR/before" > "$TEST_CONFIG_DIR/only-here"
+                rm -f "$TEST_CONFIG_DIR/calls"
+                case "$op" in
+                    push)     set -- push ;;
+                    refused)
+                        printf '#!/bin/sh\nexit 1\n' > "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
+                        chmod +x "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
+                        set -- push ;;
+                    pull|killed) set -- pull ;;
+                    additive) set -- pull --additive ;;
+                    auto)     set -- pull; export CCS_SYNC_BATCH=1 ;;
+                    status)   set -- status ;;
+                esac
+                KILL_AT=0
+                if [ "$op" = killed ]; then rnd 14; KILL_AT=$((RND + 1)); op="$op at $KILL_AT"; fi
+                ( export HOME="$M" KILL_AT TAR_CALLS="$TEST_CONFIG_DIR/calls" REAL_TAR="$real_tar" \
+                      PATH="$TEST_CONFIG_DIR/bin:$PATH"
+                  # shellcheck disable=SC2016
+                  sh -c 'CCS_PID=$$; export CCS_PID; exec "$@"' sh "$CCS" sync "$@" ) > "$TEST_CONFIG_DIR/out" 2>&1 || op="$op (failed: $(tail -n 1 "$TEST_CONFIG_DIR/out" | cut -c1-90))"
+                unset CCS_SYNC_BATCH
+                [ "$KILL_AT" -eq 0 ] || sleep 0.3    # what the killed ccs had started
+                rm -f "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
+                remote_lines | comm -13 "$TEST_CONFIG_DIR/before" - | comm -12 - "$TEST_CONFIG_DIR/excluded" > "$TEST_CONFIG_DIR/leaked"
+                if [ -s "$TEST_CONFIG_DIR/leaked" ]; then BAD="published although git excludes it: $(cat "$TEST_CONFIG_DIR/leaked")"; fi
+                find "$C" "$M/.claude-provider/sync-backup" -type f -exec cat {} + 2>/dev/null | grep '^line ' | sort -u \
+                    | comm -13 - "$TEST_CONFIG_DIR/only-here" > "$TEST_CONFIG_DIR/lost"
+                if [ -s "$TEST_CONFIG_DIR/lost" ]; then BAD="${BAD}lost: $(cat "$TEST_CONFIG_DIR/lost")"; fi ;;
+        esac
+        printf '%s %s %s %s\n' "$n" "$([ "$M" = "$A" ] && echo A || echo B)" "$op" "${f#"$TEST_CONFIG_DIR"/}" >> "$log"
+    done
+    assert_eq "seed $seed ($kind): nothing excluded is published, nothing unsaved is lost" "" "$BAD"
+    if [ -n "$BAD" ]; then sed 's/^/    /' "$log"; fi
+    export GIT_CONFIG_GLOBAL="$STUB_DIR/gitconfig"
+    teardown
+}
+printf '\033[1m[sync: random histories]\033[0m\n'
+for seed in ${CCS_SYNC_SEEDS:-13}; do sync_random "$seed" 60 repo; done
+for seed in ${CCS_SYNC_SEEDS:-21}; do sync_random "$seed" 60 gist; done
+
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
 SKILL="$(dirname "$CCS")/skills/claude-code-switch/SKILL.md"
