@@ -863,7 +863,8 @@ Three things happen on the way out, so the config actually works when it lands:
 
 **What a `.gitignore` excludes stays on this machine.** A skill's own rules, those of the checkout
 it is linked from and your global ones all count: a `.env`, a data folder or a virtualenv is never
-published, and a pull never deletes it. `ccs sync push` lists what it left out; `ccs sync status` and
+published, and a pull never deletes it. A linked skill that its checkout ignores as a whole is still
+published, without what the checkout's other rules exclude. `ccs sync push` lists what it left out; `ccs sync status` and
 `ccs doctor` show it too, for the automatic syncs. The cost: an ignored `dist/` does not reach your
 other machines either. If you want one to, un-ignore it in that skill's `.gitignore`
 (`!dist/`). A `.git` or `node_modules` directory is never published, whatever the rules say.

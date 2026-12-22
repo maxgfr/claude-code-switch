@@ -4253,18 +4253,57 @@ sync_ignored() {
     return "$rc"
 }
 
+# sync_ignored_below <linked dir> <staged copy of it> — when its checkout ignores
+# the whole directory, git would name every file in it. The user linked it, so
+# that rule is set aside and the others are applied: the checkout's rules are
+# rebuilt around the copy, at the same depth since a rule can be anchored, and
+# each one that matches the directory itself is blanked.
+sync_ignored_below() {
+    local real="$1" copy="$2" tree top rel at rule rc=0
+    top=$(git -C "$real" rev-parse --show-toplevel) || return 1
+    rel=$(git -C "$real" rev-parse --show-prefix) || return 1
+    rel="${rel%/}"
+    tree=$(mktemp -d)
+    git init -q "$tree" >/dev/null 2>&1 || rc=1
+    mkdir -p "${tree}/${rel}" "${tree}/.git/info"
+    rule=$(cd "$real" && git rev-parse --git-path info/exclude)
+    ( cd "$real" && cat "$rule" 2>/dev/null ) > "${tree}/.git/info/exclude" || true
+    at=$(dirname "$rel")
+    while :; do
+        if [ -f "${top}/${at}/.gitignore" ]; then
+            cat "${top}/${at}/.gitignore" > "${tree}/${at}/.gitignore" || rc=1
+        fi
+        [ "$at" != "." ] || break
+        at=$(dirname "$at")
+    done
+    while [ "$rc" -eq 0 ] && git -C "$tree" -c core.excludesFile= check-ignore -q --no-index "$rel"; do
+        rule=$(printf '%s\0' "$rel" \
+            | git -C "$tree" -c core.excludesFile= check-ignore -v -z --no-index --stdin | tr '\0' '\n')
+        at=$(printf '%s\n' "$rule" | sed -n 2p)
+        rule="${tree}/$(printf '%s\n' "$rule" | sed -n 1p)"
+        { is_uint "$at" && [ -f "$rule" ] && sed "${at}s/.*//" "$rule" > "${tree}/.git/rule" \
+            && cat "${tree}/.git/rule" > "$rule"; } || rc=1
+    done
+    [ "$rc" -ne 0 ] || cp -R "$copy/." "${tree}/${rel}/" || rc=1
+    [ "$rc" -ne 0 ] || sync_list_ignored "${tree}/${rel}" -c core.excludesFile= || rc=1
+    rm -rf "$tree"
+    return "$rc"
+}
+
 # The same for what is linked from a checkout, whose rules may sit above the
 # linked directory and are then not in the staged copy. Its index counts: a file
-# the checkout tracks is not ignored. A checkout that ignores the linked
-# directory as a whole says nothing about the files in it.
+# the checkout tracks is not ignored.
 sync_ignored_in_links() {
     local p real list
     sync_links | while IFS= read -r p; do
         [ -d "${CLAUDE_DIR}/${p}" ] || continue
         real=$(cd "${CLAUDE_DIR}/${p}" && pwd -P)
         git -C "$real" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue
-        if git -C "$real" check-ignore -q "$real" 2>/dev/null; then continue; fi
-        list=$(sync_list_ignored "$real") || exit 1
+        if git -C "$real" check-ignore -q "$real" 2>/dev/null; then
+            list=$(sync_ignored_below "$real" "${SYNC_DIR}/${p}") || exit 1
+        else
+            list=$(sync_list_ignored "$real") || exit 1
+        fi
         # node_modules is never sent in the first place
         [ -z "$list" ] || printf '%s\n' "$list" | CCS_P="$p" awk '
             $0 !~ /(^|\/)node_modules$/ { print ENVIRON["CCS_P"] "/" $0 }'

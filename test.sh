@@ -3823,6 +3823,25 @@ assert_contains "with an ignored file its checkout tracks" "./skills/linked/buil
 assert_not_contains "without the .env its checkout ignores" "linked/.env" "$(remote_files)"
 assert_contains "which is named" "skills/linked/.env" "$out"
 
+# The checkout ignores the whole linked directory, by three rules at two levels:
+# the link says it is wanted, and the other rules still count
+mkdir -p "$REPO/.agents/skills/gen/logs"
+printf '.env\nbuild/\n.agents/\n/.agents/skills/gen/token.txt\n' > "$REPO/.gitignore"
+printf '*\n*.pem\n' > "$REPO/.agents/.gitignore"
+printf 'logs/\n' >> "$REPO/.git/info/exclude"
+for f in .env token.txt id.pem logs/run.txt SKILL.md; do
+    printf 'g\n' > "$REPO/.agents/skills/gen/$f"
+done
+ln -s "$REPO/.agents/skills/gen" "$CLAUDE_HOME/skills/gen"
+out=$("$CCS" sync push 2>&1)
+files=$(remote_files)
+assert_contains "a linked skill its checkout ignores is published" "./skills/gen/SKILL.md" "$files"
+for f in .env token.txt id.pem logs; do
+    assert_not_contains "without $f, which another rule excludes" "gen/$f" "$files"
+    assert_contains "and $f is named" "skills/gen/$f" "$out"
+done
+assert_eq "the checkout's own rules are untouched" "*" "$(head -n 1 "$REPO/.agents/.gitignore")"
+
 # A skill deleted on another machine goes away here, its ignored files included:
 # the snapshot has them
 OTHER="$TEST_CONFIG_DIR/other-home"

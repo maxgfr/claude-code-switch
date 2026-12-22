@@ -420,7 +420,8 @@ config.
   scanned for secrets is exactly what is committed, and `sync_held_paths` keeps them through a
   restore, like a nested `.git` and `node_modules`. When the remote deleted the skill they belong
   to, they stay in the snapshot. A linked skill also follows the rules of its checkout
-  (`sync_ignored_in_links`). The list comes from `git ls-files`, not `check-ignore --stdin`, which
+  (`sync_ignored_in_links`); when that checkout ignores the linked directory itself, only the rules
+  that match the directory are set aside (`sync_ignored_below`). The list comes from `git ls-files`, not `check-ignore --stdin`, which
   misses accented names that `tar` wrote decomposed on macOS
 - **The automatic paths print nothing, so they leave files**: `sync-left-out` (the last list) and
   `sync-exposed` (ignored files the remote's history holds), read by `sync status` and `doctor`.
