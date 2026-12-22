@@ -3584,6 +3584,20 @@ chmod +x "$RL_DIR/sleep"
 out=$(CCS_RELAUNCH_NOW=1798704000 PATH="$RL_DIR:$PATH" "$CCS" --relaunch -p hi 2>&1 || true)
 assert_contains "a January reset seen in December is two days away" "in 48h 00m" "$out"
 rm -rf "$RL_DIR"
+# Feb 29, read the day after: there is none next year, and GNU date says so where
+# the BSD one turns it into March. That was an unreadable reset, and no relaunch.
+relaunch_shim "You've hit your weekly limit · resets Feb 29 at 9am (Europe/Berlin)"
+REAL_DATE=$(command -v date)
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/sh\ncase "$*" in *2029-02-29*) exit 1;; esac\nexec "%s" "$@"\n' "$REAL_DATE" > "$RL_DIR/date"
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/sh\necho "$1" >> "%s/slept"\n' "$RL_DIR" > "$RL_DIR/sleep"
+chmod +x "$RL_DIR/date" "$RL_DIR/sleep"
+# 2028-03-01 09:00 Europe/Berlin
+out=$(CCS_RELAUNCH_NOW=1835510400 PATH="$RL_DIR:$PATH" "$CCS" --relaunch -p hi 2>&1 || true)
+assert_contains "a Feb 29 that is past has passed" "has already passed" "$out"
+assert_contains "and claude is started again" "RESUMED:--continue" "$out"
+rm -rf "$RL_DIR"
 # A limit that is still there after an immediate relaunch must not become a
 # loop of back-to-back API calls
 relaunch_shim "$RL_MSG"

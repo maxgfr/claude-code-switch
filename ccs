@@ -1627,7 +1627,8 @@ relaunch_target() {
         # Except around New Year: "resets Jan 2", read on Dec 31, is next
         # January. A weekly window is what tells the two apart.
         if [ "$t" -le "$now" ]; then
-            t=$(date_to_epoch "$(printf '%s-%02d-%02d %02d:%02d' "$((y + 1))" "$mon" "$d" "$h" "$m")" "$tz") || return 1
+            # Feb 29 has no next year: GNU date refuses it, so it is past
+            t=$(date_to_epoch "$(printf '%s-%02d-%02d %02d:%02d' "$((y + 1))" "$mon" "$d" "$h" "$m")" "$tz") || t="$now"
             [ $((t - now)) -le "$RELAUNCH_WEEKLY_WINDOW" ] || t="$now"
         fi
     else
