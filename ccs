@@ -4840,14 +4840,66 @@ sync_branch() {
 # files ~/.claude does not, and staging ~/.claude over it reads them as deleted
 # — the next push then undid the other machine's work. Absent refs (a working
 # copy from an older ccs) mean HEAD, as before.
+# A third one, refs/ccs/sent, is what the last push sent for refs/ccs/local: the
+# answer can get lost on the way back, as the automatic sync stops waiting.
 sync_mark() {
     sync_git update-ref "refs/ccs/$1" "${2:-HEAD}" 2>/dev/null || true
+    [ "$1" != "local" ] || sync_git update-ref -d refs/ccs/sent 2>/dev/null || true
     return 0
 }
 
-# Before staging: back to the commit ~/.claude was last in step with
+sync_has() {
+    sync_git rev-parse --verify -q "$1" >/dev/null 2>&1
+}
+
+sync_is_ancestor() {
+    sync_git merge-base --is-ancestor "$1" "$2" 2>/dev/null
+}
+
+# sync_published <commit> — the last commit up to it that the remote has, or had
+# before it was reworked there. Nothing when it has none.
+sync_published() {
+    local tip="$1" upstream found
+    upstream="refs/remotes/origin/$(sync_branch)"
+    if sync_is_ancestor refs/ccs/sent "$upstream"; then
+        printf '%s' "$tip"
+        return 0
+    fi
+    found=$(sync_git merge-base "$tip" "$upstream" 2>/dev/null) || found=""
+    if sync_is_ancestor refs/ccs/pushed "$tip" \
+        && { [ -z "$found" ] || sync_is_ancestor "$found" refs/ccs/pushed; }; then
+        found=$(sync_git rev-parse refs/ccs/pushed)
+    fi
+    printf '%s' "$found"
+}
+
+# Before staging: back to the commit ~/.claude was last in step with, and from
+# there to the last one that is published. A commit that never reached the
+# remote is made again from what is here now: pushed as it was, it would publish
+# a file that has been ignored since. With `ask`, the remote is asked first
+# whether it is really missing.
 sync_rewind() {
-    if sync_git rev-parse --verify -q refs/ccs/local >/dev/null 2>&1; then
+    local tip base
+    tip=$(sync_git rev-parse --verify -q refs/ccs/local 2>/dev/null) \
+        || tip=$(sync_git rev-parse --verify -q HEAD 2>/dev/null) || return 0
+    base=$(sync_published "$tip")
+    if [ "$base" != "$tip" ] && [ "${1:-}" = "ask" ]; then
+        sync_git fetch --quiet origin 2>/dev/null || true
+        base=$(sync_published "$tip")
+    fi
+    sync_git reset --hard --quiet "$tip"
+    if [ -n "$base" ]; then
+        [ "$base" = "$tip" ] || sync_git reset --soft "$base"
+        sync_mark pushed "$base"
+    else
+        sync_git update-ref -d HEAD
+    fi
+    return 0
+}
+
+# Before a pull: the commits that sync_rewind took back are edits made here
+sync_unwind() {
+    if sync_has refs/ccs/local && { ! sync_has HEAD || sync_is_ancestor HEAD refs/ccs/local; }; then
         sync_git reset --hard --quiet refs/ccs/local
     fi
     return 0
@@ -5007,6 +5059,8 @@ sync_drop_unedited() {
             $0 == p || index($0, p "/") == 1 || index($0, p "%2F") == 1 { rc = 0 }
             END { exit rc }' || continue
         sync_git diff --cached --quiet refs/ccs/held -- "$@" 2>/dev/null || continue
+        # Edited, by a commit that did not reach the remote
+        ! sync_has refs/ccs/local || sync_git diff --quiet HEAD refs/ccs/local -- "$@" 2>/dev/null || continue
         sync_git reset --quiet HEAD -- "$@" >/dev/null 2>&1 || true
         sync_git clean -fdxq -- "$@" >/dev/null 2>&1 || true
         sync_git checkout --quiet -- "$@" >/dev/null 2>&1 || true
@@ -5077,6 +5131,7 @@ sync_fetch_rebase() {
 sync_push_remote() {
     local branch
     branch=$(sync_branch)
+    sync_mark sent
     sync_git push --quiet -u origin "HEAD:refs/heads/${branch}" 2>/dev/null || return 1
     sync_mark pushed refs/ccs/local
 }
@@ -5450,7 +5505,7 @@ cmd_sync_push() {
         die "this machine never synced — run 'ccs sync pull' or 'ccs sync push' once first"
     fi
     sync_recover
-    sync_rewind
+    sync_rewind ask
     sync_stage || die "nothing to back up — $CLAUDE_DIR holds none of: $SYNC_PATHS"
     sync_record_ignored
     if [ -z "${CCS_SYNC_BATCH:-}" ]; then sync_report_ignored; fi
@@ -5479,8 +5534,6 @@ cmd_sync_push() {
     fi
 
     sync_mark local
-    # Even with nothing new to commit, still talk to the remote: a previous push
-    # may have committed locally and failed to reach it.
     sync_fetch_rebase || rc=$?
     case "$rc" in
         1) die "could not reach $SYNC_REMOTE" ;;
@@ -5522,6 +5575,7 @@ cmd_sync_pull() {
     # The working copy is a pure mirror; drop leftovers from an interrupted push
     sync_git reset --hard --quiet HEAD >/dev/null 2>&1 || true
     sync_git clean -fdxq >/dev/null 2>&1 || true
+    sync_unwind
     before=$(sync_git rev-parse --verify -q HEAD 2>/dev/null) || before=""
 
     sync_fetch_rebase || rc=$?
@@ -5825,7 +5879,7 @@ sync_auto_once() {
     sync_recover
     sync_git reset --hard --quiet HEAD >/dev/null 2>&1 || true
     sync_git clean -fdxq >/dev/null 2>&1 || true
-    sync_rewind
+    sync_rewind ask
     sync_stage || return 0
     sync_record_ignored
     sync_scan_secrets "$SYNC_DIR" 2>/dev/null || return 3

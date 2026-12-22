@@ -4330,6 +4330,71 @@ assert_contains "a home repository that ignores all does not stop the backup" ".
 assert_not_contains "and its other rules count" "./commands/secret.md" "$published"
 teardown
 
+# -- A push that never reached the remote leaves nothing to publish later --
+printf '\033[1m[regression: a refused push, then another]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+REMOTE="$TEST_CONFIG_DIR/remote.git"
+refuse_pushes() { printf '#!/bin/sh\nexit 1\n' > "$REMOTE/hooks/pre-receive"; chmod +x "$REMOTE/hooks/pre-receive"; }
+accept_pushes() { rm -f "$REMOTE/hooks/pre-receive"; }
+ever_published() { git -C "$REMOTE" log --all --name-only --format= | sort -u; }
+printf 'mine\n' > "$CLAUDE_HOME/skills/demo/.env"
+refuse_pushes
+assert_exit "the first push is refused" "1" "$CCS" sync push
+accept_pushes
+printf '.env\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+"$CCS" sync push >/dev/null 2>&1
+assert_contains "the next one publishes the rest" "skills/demo/SKILL.md" "$(ever_published)"
+assert_not_contains "and no commit has the file ignored in between" "skills/demo/.env" "$(ever_published)"
+printf 'mine\n' > "$CLAUDE_HOME/commands/notes.md"
+refuse_pushes
+assert_exit "a later push is refused" "1" "$CCS" sync push
+assert_contains "status says that it is still to do" "1 file(s) differ" "$("$CCS" sync status 2>&1)"
+accept_pushes
+printf 'notes.md\n' > "$CLAUDE_HOME/commands/.gitignore"
+"$CCS" sync push >/dev/null 2>&1
+assert_contains "the push after that one arrives" "commands/.gitignore" "$(ever_published)"
+assert_not_contains "without that file" "commands/notes.md" "$(ever_published)"
+
+# A pull in between still merges the edits that were not published
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir "$OTHER"
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf 'from B\n' > "$OTHER/.claude/commands/b.md"
+printf 'from A\n' > "$CLAUDE_HOME/commands/a.md"
+refuse_pushes
+"$CCS" sync push >/dev/null 2>&1 || true
+accept_pushes
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+"$CCS" sync status >/dev/null 2>&1
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "a pull keeps an edit whose push was refused" "from A" "$(cat "$CLAUDE_HOME/commands/a.md" 2>/dev/null)"
+assert_eq "and brings the other machine's" "from B" "$(cat "$CLAUDE_HOME/commands/b.md" 2>/dev/null)"
+
+# The remote took it but the answer was lost, as when the automatic sync runs out
+# of time. Made again, that commit conflicted with itself.
+"$CCS" sync push >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf 'from B again\n' > "$OTHER/.claude/commands/b.md"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+mkdir "$TEST_CONFIG_DIR/lost"
+cat > "$TEST_CONFIG_DIR/lost/git" <<SHIM
+#!/bin/sh
+"$(command -v git)" "\$@" || exit
+case " \$* " in *" push "*) exit 1 ;; esac
+SHIM
+chmod +x "$TEST_CONFIG_DIR/lost/git"
+printf 'second\n' > "$CLAUDE_HOME/commands/a.md"
+PATH="$TEST_CONFIG_DIR/lost:$PATH" "$CCS" sync push >/dev/null 2>&1 || true
+assert_eq "the remote has it" "second" "$(git -C "$REMOTE" show HEAD:commands/a.md)"
+printf 'third\n' > "$CLAUDE_HOME/commands/a.md"
+assert_exit "the next push goes through" "0" "$CCS" sync push
+assert_eq "with the last edit" "third" "$(git -C "$REMOTE" show HEAD:commands/a.md)"
+assert_eq "and the other machine's" "from B again" "$(git -C "$REMOTE" show HEAD:commands/b.md)"
+teardown
+
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
 SKILL="$(dirname "$CCS")/skills/claude-code-switch/SKILL.md"

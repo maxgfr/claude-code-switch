@@ -473,6 +473,11 @@ config.
   pushed, and may be absent (older working copy: `HEAD`, as before). `sync_restore` is the one way
   from `HEAD` to `~/.claude`, and in the auto path it comes *before* the push, so a failed push
   leaves nothing ahead
+- **A commit that never reached the remote is made again, not pushed.** A first push that was refused
+  left a commit with a `.env`; ignored since, that file still went out with the next push, one commit
+  down. `sync_rewind` goes back to the last published commit (`sync_published`) and what is here now is
+  staged over it. `refs/ccs/sent` tells a push that was refused from one whose answer was lost: made
+  again, that one conflicted with itself. `sync_unwind` keeps those edits for a pull to merge
 - **A new machine is not a newer version.** `sync_never_synced` (remote has commits, no
   `sync-state` here) stops the automatic paths: the first launch with `auto on` used to publish a
   bare `~/.claude` as the deletion of everything. The explicit `sync push` still replaces the remote.
