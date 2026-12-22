@@ -4395,6 +4395,46 @@ assert_eq "with the last edit" "third" "$(git -C "$REMOTE" show HEAD:commands/a.
 assert_eq "and the other machine's" "from B again" "$(git -C "$REMOTE" show HEAD:commands/b.md)"
 teardown
 
+# -- Everything that is not ignored arrives, whatever its name --
+printf '\033[1m[regression: names that git treats apart]\033[0m\n'
+# In a gist the files are all at the top, under names that global rules match
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" config set _sync kind gist >/dev/null 2>&1
+"$CCS" config set _sync include_ccs true >/dev/null 2>&1
+cp "$STUB_DIR/gitconfig" "$TEST_CONFIG_DIR/gitconfig"
+printf '/*.md\nconfig\n.ccs-*\n' > "$TEST_CONFIG_DIR/global"
+git config -f "$TEST_CONFIG_DIR/gitconfig" core.excludesFile "$TEST_CONFIG_DIR/global"
+out=$(GIT_CONFIG_GLOBAL="$TEST_CONFIG_DIR/gitconfig" "$CCS" sync push 2>&1)
+published=$(remote_files)
+for f in skills%2Fdemo%2FSKILL.md commands%2Fgo.md ccs%2Fconfig .ccs-sync; do
+    assert_contains "$f is published" "./$f" "$published"
+done
+assert_not_contains "what the rule is about is not" "./CLAUDE.md" "$published"
+assert_contains "and is named" "        CLAUDE.md" "$out"
+GIT_CONFIG_GLOBAL="$TEST_CONFIG_DIR/gitconfig" "$CCS" sync pull >/dev/null 2>&1
+assert_eq "so that a pull does not delete the others" "run it" "$(cat "$CLAUDE_HOME/commands/go.md" 2>/dev/null)"
+teardown
+
+# git quotes these names in its lists, and a pull took them for missing
+sync_setup
+make_claude_home
+sync_init_repo
+TAB=$(printf '\t')
+for f in 'a"b.md' 'a\b.md' "a${TAB}b.md"; do printf 'odd\n' > "$CLAUDE_HOME/commands/$f"; done
+printf 'line\n' > "$CLAUDE_HOME/commands/new
+line.md"
+out=$("$CCS" sync push 2>&1)
+assert_contains "a name that holds a newline is refused aloud" "the name holds a newline" "$out"
+"$CCS" sync pull >/dev/null 2>&1
+"$CCS" sync push >/dev/null 2>&1
+for f in 'a"b.md' 'a\b.md' "a${TAB}b.md"; do
+    assert_eq "$f survives a push and a pull" "odd" "$(cat "$CLAUDE_HOME/commands/$f" 2>/dev/null)"
+    assert_eq "and stays on the remote" "odd" "$(git -C "$TEST_CONFIG_DIR/remote.git" show "HEAD:commands/$f" 2>/dev/null)"
+done
+teardown
+
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
 SKILL="$(dirname "$CCS")/skills/claude-code-switch/SKILL.md"

@@ -868,7 +868,8 @@ published, and a pull never deletes it. A linked skill that its checkout ignores
 published, without what the checkout's other rules exclude. `ccs sync push` lists what it left out; `ccs sync status` and
 `ccs doctor` show it too, for the automatic syncs. The cost: an ignored `dist/` does not reach your
 other machines either. If you want one to, un-ignore it in that skill's `.gitignore`
-(`!dist/`). A `.git` or `node_modules` directory is never published, whatever the rules say.
+(`!dist/`). A `.git` or `node_modules` directory is never published, whatever the rules say,
+and neither is a file whose name holds a newline.
 
 When your global rules, or `~/.claude/.gitignore`, exclude `CLAUDE.md`, `settings.json` or a whole folder such as `commands/`,
 ccs does not publish it from this machine and does not delete it either: the remote and your other

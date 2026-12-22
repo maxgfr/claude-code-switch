@@ -4244,7 +4244,7 @@ sync_list_ignored() {
     shift
     list=$(mktemp)
     ( cd "$dir" && git "$@" ls-files -o -i --exclude-standard --directory -z ) > "$list" 2>/dev/null || rc=1
-    [ "$rc" -ne 0 ] || tr '\0' '\n' < "$list" | sed 's|/$||' | sync_topmost
+    [ "$rc" -ne 0 ] || tr '\n\0' '\1\n' < "$list" | awk 'index($0, "\1") == 0' | sed 's|/$||' | sync_topmost
     rm -f "$list"
     return "$rc"
 }
@@ -4663,6 +4663,19 @@ sync_keep_top_level() {
     done
 }
 
+# Every list here has one path per line, so a name that holds a newline cannot be
+# restored, nor be told from an ignored one: it is not published
+sync_drop_multiline() {
+    local list
+    list=$(cd "$SYNC_DIR" && find . -name .git -prune -o -name '*
+*' -prune -print)
+    [ -n "$list" ] || return 0
+    warn "not backed up, because the name holds a newline:"
+    sync_print_list "$list" >&2
+    ( cd "$SYNC_DIR" && find . -name .git -prune -o -name '*
+*' -prune -exec rm -rf {} + )
+}
+
 # Build the tree to publish inside the working copy.
 # Returns 1 when ~/.claude holds nothing worth backing up — the caller decides
 # whether that is an error (push) or just something to report (status).
@@ -4678,6 +4691,7 @@ sync_stage() {
     for p in $SYNC_SKIP; do
         rm -rf "${SYNC_DIR:?}/${p}"
     done
+    sync_drop_multiline
     SYNC_IGNORED=$(sync_ignored "$SYNC_DIR") \
         || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was backed up"
     SYNC_IGNORED=$(printf '%s\n' "$SYNC_IGNORED" | sed '/^$/d' | sync_topmost)
@@ -4711,6 +4725,24 @@ EOF
     return 0
 }
 
+# Add to the index all that sync_stage left in the working copy. It took out what
+# git ignores under its name in ~/.claude, and the user's global rules are not
+# about the other names there: a gist's skills%2Fdemo%2FSKILL.md, which "/*.md"
+# matches, ccs/config, the manifest. A plain `git add` skipped those without a
+# word, and the next pull deleted them. Whatever is still missing stops the sync.
+sync_add() {
+    local left
+    sync_git add -A || return 1
+    [ -n "$(sync_git ls-files -o | head -n 1)" ] || return 0
+    set -- "$SYNC_MANIFEST"
+    [ ! -d "${SYNC_DIR}/ccs" ] || set -- "$@" ccs
+    [ "$SYNC_KIND" != "gist" ] || set -- .
+    sync_git -c core.excludesFile=/dev/null add -A -- "$@" || return 1
+    left=$(sync_git ls-files -o -z | tr '\0' '\n')
+    [ -z "$left" ] || die "git does not take these files, so nothing was backed up:
+$(sync_print_list "$left")"
+}
+
 # The first ten lines of a list, indented
 sync_print_list() {
     local n
@@ -4736,7 +4768,8 @@ sync_find_exposed() {
         set -- "$@" ^refs/ccs/searched
     fi
     sync_git rev-list "$@" 2>/dev/null \
-        | sync_git -c core.quotePath=false diff-tree --stdin --root -r --no-renames --no-commit-id --name-only 2>/dev/null \
+        | sync_git diff-tree --stdin --root -r -z --no-renames --no-commit-id --name-only 2>/dev/null \
+        | tr '\0' '\n' \
         | if [ "$SYNC_KIND" = "gist" ]; then sed 's/%2F/\//g; s/%25/%/g'; else cat; fi \
         | CCS_IGNORED="$SYNC_IGNORED" CCS_KEPT="$SYNC_KEPT" awk '
             BEGIN {
@@ -5033,7 +5066,7 @@ sync_restore() {
 # tree of ~/.claude right after a restore: it tells an edit from a leftover.
 sync_remember_held() {
     local tree
-    if sync_stage && sync_git add -A && tree=$(sync_git write-tree 2>/dev/null); then
+    if sync_stage && sync_add && tree=$(sync_git write-tree 2>/dev/null); then
         sync_mark held "$tree"
     fi
     sync_git reset --hard --quiet HEAD
@@ -5047,7 +5080,7 @@ sync_drop_unedited() {
     local p files
     [ -n "${CCS_SYNC_BATCH:-}" ] || return 0
     sync_git rev-parse --verify -q refs/ccs/held >/dev/null 2>&1 || return 0
-    files=$(sync_git -c core.quotePath=false ls-tree -r --name-only HEAD 2>/dev/null) || return 0
+    files=$(sync_git ls-tree -r -z --name-only HEAD 2>/dev/null | tr '\0' '\n') || return 0
     { sync_links; printf 'ccs/config\n'; } | while IFS= read -r p; do
         set -- ":(literal)$p"
         if [ "$SYNC_KIND" = "gist" ]; then
@@ -5142,13 +5175,13 @@ sync_push_remote() {
 # back from `git ls-files` as `"skills/caf\303\251/SKILL.md"` — quotes and
 # octal escapes included. `cp` then misses a file that is really there, `||
 # true` hides it, the pull drops it, and the next push deletes it from the
-# remote as well. `-c core.quotePath=false` is what makes the listing name the
-# files that exist.
+# remote as well. The same goes for a quote, a tab or a backslash, which
+# core.quotePath=false leaves quoted: only -z names the files that exist.
 sync_materialize() {
     local repo="$1" dest="$2" kind="$3" f
     rm -rf "$dest"
     mkdir -p "$dest"
-    ( cd "$repo" && git -c core.quotePath=false ls-files ) 2>/dev/null | while IFS= read -r f; do
+    ( cd "$repo" && git ls-files -z | tr '\0' '\n' ) 2>/dev/null | while IFS= read -r f; do
         [ -n "$f" ] || continue
         sync_path_is_contained "$f" || continue
         # ccs never publishes a link (tar -h), and following one someone else
@@ -5516,7 +5549,7 @@ cmd_sync_push() {
         fi
     fi
 
-    sync_git add -A
+    sync_add
     sync_drop_unedited
     local changed=""
     if [ -n "$(sync_git status --porcelain)" ]; then
@@ -5767,7 +5800,7 @@ cmd_sync_status() {
                 printf '  %sIgnored:%s    left out, because a .gitignore excludes it\n' "${C_BOLD}" "${C_RESET}"
                 sync_print_list "$SYNC_IGNORED"
             fi
-            sync_git add -A >/dev/null 2>&1 || true
+            sync_add
             pending=$(sync_git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
             if [ "${pending:-0}" -gt 0 ]; then
                 printf '  %sPending:%s    %s file(s) differ from the remote\n' \
@@ -5883,7 +5916,7 @@ sync_auto_once() {
     sync_stage || return 0
     sync_record_ignored
     sync_scan_secrets "$SYNC_DIR" 2>/dev/null || return 3
-    sync_git add -A
+    sync_add
     sync_drop_unedited
     if [ -n "$(sync_git status --porcelain)" ]; then
         sync_git commit -q -m "ccs sync from $(uname -n 2>/dev/null || printf 'unknown')"

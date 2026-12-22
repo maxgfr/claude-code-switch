@@ -509,7 +509,11 @@ config.
 - **`git ls-files` must be asked for real names.** `core.quotePath` is on by default, so a path
   with any non-ASCII byte comes back as `"skills/caf\303\251/SKILL.md"`. `cp` then missed a file
   that was really there, the pull dropped it and the next push deleted it from the remote as well.
-  Every `ls-files` call passes `-c core.quotePath=false`
+  `core.quotePath=false` still quotes a tab, a quote or a backslash, so names are read with `-z`. A
+  name with a newline is not published (`sync_drop_multiline`): every list has one path per line
+- **`sync_add`, never a bare `git add -A`.** Global rules also apply to the names of the working copy,
+  and `/*.md` matches each flattened file of a gist: skipped without a word, then deleted by the next
+  pull. It adds what `sync_stage` left without the global rules, and stops if anything is missing
 - Mirror is the default (`prune=true`); `--additive` / `prune=false` only ever adds. `sync_apply`
   is the **only** function that writes into `~/.claude`, and `sync_backup_claude` always runs first
 - `sync_stage` returns 1 (not `die`) when `~/.claude` has nothing to back up, so `sync status`
