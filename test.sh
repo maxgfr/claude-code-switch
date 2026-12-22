@@ -725,6 +725,8 @@ comp() {  # <cword> <words...> → COMPREPLY
 assert_contains "commands complete after ccs" "doctor" "$(comp 1 ccs d)"
 assert_contains "providers complete after use" "mine_x" "$(comp 2 ccs use mi)"
 assert_contains "use completes auto" "auto" "$(comp 3 ccs use zai a)"
+printf '\n[noted]  # work\napi_key=k\nmodel=m\n' >> "$TEST_CONFIG_DIR/.claude-provider/config"
+assert_contains "a header with a trailing comment is completed too" "noted" "$(comp 2 ccs use no)"
 assert_not_contains "reserved sections are not providers" "_sync" "$(comp 2 ccs use "")"
 assert_contains "providers complete after with" "zai" "$(comp 2 ccs with z)"
 assert_contains "config completes get/set" "set" "$(comp 2 ccs config s)"
@@ -2707,6 +2709,34 @@ assert_contains "pull merges the remote model" "model=glm-from-remote" "$cfg"
 assert_contains "pull keeps the local API key" "api_key=test-key-123" "$cfg"
 assert_contains "pull does not adopt a remote sync target" "remote=$TEST_CONFIG_DIR/remote.git" \
     "$(sed -n 's|^remote=file://|remote=|p' "$TEST_CONFIG_DIR/.claude-provider/config")"
+teardown
+
+# `[second] # work` is a header like any other: its keys went to the section above
+sync_setup
+make_claude_home
+sync_init_repo
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir "$OTHER"
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+"$CCS" config set _sync include_ccs true >/dev/null 2>&1
+HOME="$OTHER" "$CCS" config set _sync include_ccs true >/dev/null 2>&1
+printf '\n[first]\nmodel=one\n[second]  # work\nmodel=two\n' >> "$TEST_CONFIG_DIR/.claude-provider/config"
+"$CCS" sync push >/dev/null 2>&1
+remote_cfg=$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:ccs/config)
+assert_contains "the section is published" "[second]" "$remote_cfg"
+assert_not_contains "without the comment, which an older ccs does not read" "# work" "$remote_cfg"
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+assert_eq "a pull keeps the first section's model" "one" "$(HOME="$OTHER" "$CCS" config get first model)"
+assert_eq "and brings the second section" "two" "$(HOME="$OTHER" "$CCS" config get second model)"
+# As an older ccs published it, and with spaces around the =
+git clone -q "$SYNC_REMOTE_URL" "$TEST_CONFIG_DIR/by-hand" 2>/dev/null
+printf '[first]\nmodel = uno\n[second]  # work\nmodel = dos\n[third\nmodel=lost\n' > "$TEST_CONFIG_DIR/by-hand/ccs/config"
+( cd "$TEST_CONFIG_DIR/by-hand" && git -c user.email=t@t -c user.name=t commit -qam x && git push -q origin HEAD ) >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+cfg=$(cat "$OTHER/.claude-provider/config")
+assert_contains "a commented header from an older ccs is read" "model=dos" "$cfg"
+assert_contains "without the space after the =" "model=uno" "$cfg"
+assert_not_contains "and keys under a header that is not closed are dropped" "lost" "$cfg"
 teardown
 
 # -- import brings someone else's config in, without adopting their remote --

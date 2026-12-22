@@ -4752,12 +4752,15 @@ EOF
         mkdir -p "${SYNC_DIR}/ccs"
         # Drop [_sync] (machine-specific, and importing it would point someone
         # else's ccs at your remote) and blank every api_key= on the way out,
-        # one commented out included: an old key is still a key.
+        # one commented out included: an old key is still a key. What follows a
+        # header goes too: ccs 1.17.2 and older take `[zai] # work` for no
+        # header when they pull, and give its keys to the section above.
         awk '
             /^[ \t]*\[/ { in_sync = ($0 ~ /^[ \t]*\[_sync\]/) }
             !in_sync { print }
         ' "$CONFIG_FILE" \
-            | sed 's/^\([[:space:]#]*api_key[[:space:]]*=\).*/\1/' \
+            | sed -e 's/^\([[:space:]#]*api_key[[:space:]]*=\).*/\1/' \
+                -e 's/^\([[:space:]]*\[[^]]*\]\).*/\1/' \
             > "${SYNC_DIR}/ccs/config"
     fi
     sync_write_manifest
@@ -5576,8 +5579,14 @@ sync_merge_ccs_config() {
         line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         case "$line" in
             ""|\#*) continue ;;
-            \[*\])
-                section=$(printf '%s' "$line" | sed 's/^\[//;s/\]$//')
+            # Same rule as parse_config: `[zai]  # work` is a header too. Taken
+            # for no header, its keys went to the section above.
+            \[*)
+                section=${line#\[}
+                case "$section" in
+                    *\]*) section=${section%%\]*} ;;
+                    *)    section="" ;;
+                esac
                 case "$section" in
                     *[!a-zA-Z0-9_]*|_sync) section="" ;;
                 esac
@@ -5591,6 +5600,7 @@ sync_merge_ccs_config() {
         esac
         key=$(printf '%s' "${line%%=*}" | sed 's/[[:space:]]*$//')
         value="${line#*=}"
+        value=${value#"${value%%[![:space:]]*}"}
         case "$key" in
             *[!a-zA-Z0-9_]*|'') continue ;;
         esac
@@ -6242,7 +6252,7 @@ cmd_version() {
 # from main()'s own case labels and fails when the two drift apart.
 CCS_COMMANDS="use list ls status st config cfg launch run with env models notify pack caffeine relaunch sync doctor reset purge help version completion"
 CCS_LAUNCH_FLAGS="--caffeine --caffeine=display --no-caffeine --relaunch --no-relaunch"
-CCS_SECTION_SED='s/^[[:space:]]*\[\([A-Za-z0-9][A-Za-z0-9_]*\)\][[:space:]]*$/\1/p'
+CCS_SECTION_SED='s/^[[:space:]]*\[\([A-Za-z0-9][A-Za-z0-9_]*\)\].*$/\1/p'
 
 completion_bash() {
     cat <<EOF

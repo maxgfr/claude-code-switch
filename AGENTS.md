@@ -560,7 +560,9 @@ config.
   50 ms, not a full second
 - `include_ccs=true` publishes `~/.claude-provider/config` with every `api_key=` blanked — a
   commented-out one too — and the `[_sync]` section stripped. On the way back, `sync_merge_ccs_config` writes an `api_key` only when
-  the local one is empty — a pull must never cost a key. `sync import --with-ccs` passes `foreign`:
+  the local one is empty — a pull must never cost a key. Its headers are read like `parse_config`'s, and
+  a comment after one is dropped on push: ccs 1.17.2 and older took `[zai] # work` for no header on
+  a pull, and gave its keys to the section above. `sync import --with-ccs` passes `foreign`:
   the `base_url` of a provider with a local key is then kept, or an imported config could have that
   key sent to an endpoint of its choosing. `sync_materialize` skips symlinks for the same reason
 - `test.sh` runs the whole sync suite against a `git init --bare` repo over `file://`: no network,
