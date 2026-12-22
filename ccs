@@ -86,6 +86,11 @@ SYNC_CRITICAL_FILE="${CONFIG_DIR}/sync-critical"
 # Held by whoever uses the working copy: a directory, since mkdir is atomic,
 # with the owner's pid inside so that a lock left by a dead process is taken over.
 SYNC_LOCK_DIR="${CONFIG_DIR}/sync-lock"
+# What the last sync left out because git ignores it, and which of those files an
+# earlier one had published: `sync status` and `doctor` show both, since the
+# automatic paths print nothing.
+SYNC_LEFT_OUT_FILE="${CONFIG_DIR}/sync-left-out"
+SYNC_EXPOSED_FILE="${CONFIG_DIR}/sync-exposed"
 SYNC_MANIFEST=".ccs-sync"
 SYNC_HOME_TOKEN="__CCS_HOME__"                # stands in for $HOME in the remote
 SYNC_ESC_TOKEN="__CCS_ESC__"                  # escapes a literal SYNC_HOME_TOKEN in content
@@ -2453,6 +2458,9 @@ ${C_BOLD}CONFIG SYNC${C_RESET}
     machine's is brought in, and neither undoes the other. On a machine that
     never synced they do nothing until you run 'ccs sync pull' or 'push' once.
 
+    Files a .gitignore excludes stay on this machine: never published, never
+    deleted by a pull. 'ccs sync push' and 'ccs sync status' list them.
+
     Set include_ccs=true in [_sync] to back up this config too — every
     api_key= is blanked before it leaves the machine.
 
@@ -2920,6 +2928,14 @@ doctor_sync() {
     fi
     if [ "$SYNC_AUTO_LAUNCH" = "true" ] && ! have_git; then
         doctor_warn "sync auto is on but git is missing — every launch will skip it"
+    fi
+    if [ -s "$SYNC_LEFT_OUT_FILE" ]; then
+        doctor_ok "sync leaves out what a .gitignore excludes — on this machine only:"
+        sync_print_list "$(cat "$SYNC_LEFT_OUT_FILE")"
+    fi
+    if [ -s "$SYNC_EXPOSED_FILE" ]; then
+        doctor_warn "ignored files are in the history of the sync remote (see 'ccs sync status'):"
+        sync_print_list "$(cat "$SYNC_EXPOSED_FILE")"
     fi
 }
 
@@ -4190,14 +4206,69 @@ sync_copy_tree() {
 }
 
 # Everything but .git — ccs owns this working copy entirely, and wiping it makes
-# `git add -A` report deletions, which is what mirror semantics need. `-f` goes
-# with it everywhere: a skill's own .gitignore, or the user's global one, says
-# what belongs in *that* repository, and a file it hides was reported as backed
-# up, then deleted by the next mirror pull.
+# `git add -A` report deletions, which is what mirror semantics need. Never
+# with `-f`: an ignore rule may be all that stands between a .env and the remote.
+# sync_stage leaves the ignored files out itself, so that they can be named.
 sync_wipe_worktree() {
     [ -d "$SYNC_DIR" ] || return 0
     find "$SYNC_DIR" -mindepth 1 -maxdepth 1 -not -name '.git' -exec rm -rf {} +
     return 0
+}
+
+# Drop from a list the entries that lie below another one
+sync_topmost() {
+    LC_ALL=C sort -u | awk '
+        { n = split($0, part, "/"); path = ""
+          for (i = 1; i < n; i++) { path = path part[i]; if (path in seen) next; path = path "/" }
+          seen[$0]; print }'
+}
+
+# sync_list_ignored <dir> <git options...> — what git ignores below <dir>, one
+# path per line, a directory standing for all it holds. Git walks the directory
+# itself: `check-ignore` compares the names it is given byte for byte, and tar
+# writes an accented one decomposed on macOS, so it missed what `git add` skips.
+# Returns 1 when git could not tell, which must never read as "nothing ignored".
+sync_list_ignored() {
+    local dir="$1" list rc=0
+    shift
+    list=$(mktemp)
+    ( cd "$dir" && git "$@" ls-files -o -i --exclude-standard --directory -z ) > "$list" 2>/dev/null || rc=1
+    [ "$rc" -ne 0 ] || tr '\0' '\n' < "$list" | sed 's|/$||' | sync_topmost
+    rm -f "$list"
+    return "$rc"
+}
+
+# What git ignores in a staged tree or a snapshot of ~/.claude, by the rules in
+# it and the user's global ones. Such a file — a .env, a data folder, a
+# virtualenv — stays on this machine: never published (sync_stage), never
+# deleted by a restore (sync_held_paths).
+sync_ignored() {
+    local root="$1" gd rc=0
+    gd=$(mktemp -d)
+    # A repository of its own: the rules of one that happens to hold ~/.claude,
+    # and the index of the working copy, are about something else
+    git init -q "$gd" >/dev/null 2>&1 || rc=1
+    [ "$rc" -ne 0 ] || sync_list_ignored "$root" --git-dir="${gd}/.git" --work-tree=. || rc=1
+    rm -rf "$gd"
+    return "$rc"
+}
+
+# The same for what is linked from a checkout, whose rules may sit above the
+# linked directory and are then not in the staged copy. Its index counts: a file
+# the checkout tracks is not ignored. A checkout that ignores the linked
+# directory as a whole says nothing about the files in it.
+sync_ignored_in_links() {
+    local p real list
+    sync_links | while IFS= read -r p; do
+        [ -d "${CLAUDE_DIR}/${p}" ] || continue
+        real=$(cd "${CLAUDE_DIR}/${p}" && pwd -P)
+        git -C "$real" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue
+        if git -C "$real" check-ignore -q "$real" 2>/dev/null; then continue; fi
+        list=$(sync_list_ignored "$real") || exit 1
+        # node_modules is never sent in the first place
+        [ -z "$list" ] || printf '%s\n' "$list" | CCS_P="$p" awk '
+            $0 !~ /(^|\/)node_modules$/ { print ENVIRON["CCS_P"] "/" $0 }'
+    done
 }
 
 # Swap $HOME for a placeholder (and back) across a staged tree, so hook commands
@@ -4378,8 +4449,10 @@ sync_detect_kind() {
 # legitimately carry an env block, and a skill can carry an example key that is
 # not an example at all.
 sync_scan_secrets() {
-    local root="$1" hits
-    hits=$(grep -RInoE --exclude-dir=.git \
+    local root="$1" hits rc=0
+    # Every byte that gets committed: -a, since -I skips a file as binary for one
+    # NUL or, in a UTF-8 locale, one Latin-1 letter
+    hits=$(LC_ALL=C grep -RanoE --exclude-dir=.git \
         -e 'sk-ant-[A-Za-z0-9_-]{12,}' \
         -e 'sk-or-v1-[A-Za-z0-9]{12,}' \
         -e 'sk-proj-[A-Za-z0-9_-]{12,}' \
@@ -4393,11 +4466,15 @@ sync_scan_secrets() {
         -e 'BEGIN [A-Z ]*PRIVATE KEY' \
         -e '"apiKey"[[:space:]]*:[[:space:]]*"[^"]+"' \
         -e 'ANTHROPIC_(API_KEY|AUTH_TOKEN)"?[[:space:]]*[:=][[:space:]]*"?[A-Za-z0-9_-]{12,}' \
-        "$root" 2>/dev/null) || hits=""
+        "$root" 2>/dev/null) || rc=$?
+    if [ -z "$hits" ] && [ "$rc" -gt 1 ]; then
+        printf '    some files could not be read, so not checked\n' >&2
+        return 1
+    fi
     [ -n "$hits" ] || return 0
     # Where, and the first characters of what: this goes to a terminal, or to the
     # agent that ran the push, and must not be one more place the secret is in.
-    printf '%s\n' "$hits" | head -20 | sed -e "s|^${root}/|    |" \
+    printf '%s\n' "$hits" | head -20 | LC_ALL=C sed -e "s|^${root}/|    |" \
         -e 's/^\(.*:[0-9][0-9]*:\)\(.\{12\}\).*/\1\2…/' >&2
     return 1
 }
@@ -4405,6 +4482,7 @@ sync_scan_secrets() {
 # Build the tree to publish inside the working copy.
 # Returns 1 when ~/.claude holds nothing worth backing up — the caller decides
 # whether that is an error (push) or just something to report (status).
+# SYNC_IGNORED then lists what was left out because git ignores it.
 sync_stage() {
     local paths p
     paths=$(sync_existing_paths "$CLAUDE_DIR")
@@ -4415,6 +4493,15 @@ sync_stage() {
     for p in $SYNC_SKIP; do
         rm -rf "${SYNC_DIR:?}/${p}"
     done
+    SYNC_IGNORED=$(sync_ignored "$SYNC_DIR" && sync_ignored_in_links) \
+        || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was backed up"
+    SYNC_IGNORED=$(printf '%s\n' "$SYNC_IGNORED" | sed '/^$/d' | sync_topmost)
+    while IFS= read -r p; do
+        [ -z "$p" ] || rm -rf "${SYNC_DIR:?}/${p}"
+    done <<EOF
+$SYNC_IGNORED
+EOF
+    # Whatever is left is what gets committed: the secret scan reads this tree
     sync_strip_ccs_hooks "${SYNC_DIR}/settings.json"
     if [ "${SYNC_INCLUDE_CCS:-}" = "true" ]; then
         mkdir -p "${SYNC_DIR}/ccs"
@@ -4434,6 +4521,57 @@ sync_stage() {
         sync_flatten_tree "$SYNC_DIR"
     fi
     return 0
+}
+
+# The first ten lines of a list, indented
+sync_print_list() {
+    local n
+    n=$(printf '%s\n' "$1" | wc -l | tr -d ' ')
+    printf '%s\n' "$1" | head -10 | sed 's/^/        /'
+    [ "$n" -le 10 ] || printf '        and %s more\n' "$((n - 10))"
+}
+
+# Ignored files that the remote has all the same, pushed by an older ccs or
+# before the rule existed. The next commit removes them, the history does not.
+sync_find_exposed() {
+    local ref
+    [ -n "$SYNC_IGNORED" ] || return 0
+    for ref in HEAD "origin/$(sync_branch)"; do
+        sync_git -c core.quotePath=false ls-tree -r --name-only "$ref" 2>/dev/null || true
+    done | if [ "$SYNC_KIND" = "gist" ]; then sed 's/%2F/\//g; s/%25/%/g'; else cat; fi \
+        | CCS_IGNORED="$SYNC_IGNORED" awk '
+            BEGIN { n = split(ENVIRON["CCS_IGNORED"], top, "\n") }
+            { for (i = 1; i <= n; i++) if ($0 == top[i] || index($0, top[i] "/") == 1) { print; next } }' \
+        | LC_ALL=C sort -u
+}
+
+# Leave a trace of what was left out, for every path that is about to push
+sync_record_ignored() {
+    local exposed
+    printf '%s' "$SYNC_IGNORED" > "$SYNC_LEFT_OUT_FILE"
+    exposed=$(sync_find_exposed)
+    [ -n "$exposed" ] || return 0
+    exposed=$( { cat "$SYNC_EXPOSED_FILE" 2>/dev/null || true; printf '%s\n' "$exposed"; } | LC_ALL=C sort -u)
+    printf '%s\n' "$exposed" > "$SYNC_EXPOSED_FILE"
+}
+
+sync_report_ignored() {
+    if [ -n "$SYNC_IGNORED" ]; then
+        note "Not backed up, because a .gitignore excludes it — it stays on this machine:"
+        sync_print_list "$SYNC_IGNORED" >&2
+        printf '    To back one up, un-ignore it in the .gitignore of that skill.\n' >&2
+    fi
+    sync_report_exposed
+}
+
+sync_report_exposed() {
+    [ -s "$SYNC_EXPOSED_FILE" ] || return 0
+    warn "ignored files were published by an earlier sync:"
+    sync_print_list "$(cat "$SYNC_EXPOSED_FILE")" >&2
+    printf '%s\n' "    A push removes them from the current version, but not from the history of
+    $SYNC_REMOTE
+    Change every secret they hold. To erase them, delete that gist or repo, create
+    a new one and run 'ccs sync init' on it, which also ends this message." >&2
 }
 
 sync_git_identity() {
@@ -4657,19 +4795,10 @@ sync_backup_claude() {
     return 0
 }
 
-# sync_apply <tree> <prune> — the only function that writes into ~/.claude
-# The entries a restore must leave alone, one path per line, relative to
-# ~/.claude: $SYNC_SKIP, and every allow-listed path, or entry of an
-# allow-listed directory, that is a symlink to something that exists — a skill linked from its own checkout is
-# that checkout's to update. Pushed by content (tar -ch), it used to come back
-# as a frozen copy on the very machine it was linked on, at every pull. A link
-# whose target is gone is not held, so a new machine still gets the copy. Last,
-# what sync_copy_tree never sends: a checkout's .git, and node_modules.
-sync_held_paths() {
+# Every allow-listed path, or entry of an allow-listed directory, that is a
+# symlink to something that exists
+sync_links() {
     local p e
-    for p in $SYNC_SKIP; do
-        printf '%s\n' "$p"
-    done
     for p in $SYNC_PATHS; do
         if [ -L "${CLAUDE_DIR}/${p}" ]; then
             [ ! -e "${CLAUDE_DIR}/${p}" ] || printf '%s\n' "$p"
@@ -4681,18 +4810,48 @@ sync_held_paths() {
                 printf '%s\n' "${e#"${CLAUDE_DIR}/"}"
             fi
         done
-        ( cd "$CLAUDE_DIR" && find "$p" \( -name .git -o -name node_modules \) -prune -print 2>/dev/null ) || true
     done
 }
 
+# The entries a restore must leave alone, one path per line, relative to
+# ~/.claude: $SYNC_SKIP, and the links — a skill linked from its own checkout is
+# that checkout's to update. Pushed by content (tar -ch), it used to come back
+# as a frozen copy on the very machine it was linked on, at every pull. A link
+# whose target is gone is not held, so a new machine still gets the copy. Last,
+# what is never sent: a checkout's .git, node_modules, and what git ignores,
+# read from the snapshot every restore starts with.
+sync_held_paths() {
+    local list=""
+    if [ -n "${SYNC_LAST_BACKUP:-}" ]; then
+        list=$(sync_ignored "$SYNC_LAST_BACKUP") || return 1
+    fi
+    # One entry inside another would be moved twice, and lost
+    { printf '%s\n' "$list"; sync_held_unignored; } | sed '/^$/d' | sync_topmost
+}
+
+sync_held_unignored() {
+    local p
+    for p in $SYNC_SKIP; do
+        printf '%s\n' "$p"
+    done
+    sync_links
+    for p in $SYNC_PATHS; do
+        if [ -d "${CLAUDE_DIR}/${p}" ] && [ ! -L "${CLAUDE_DIR}/${p}" ]; then
+            ( cd "$CLAUDE_DIR" && find "$p" \( -name .git -o -name node_modules \) -prune -print 2>/dev/null ) || true
+        fi
+    done
+}
+
+# sync_apply <tree> <prune> — the only function that writes into ~/.claude
 sync_apply() {
-    local tree="$1" prune="$2" p keep held
+    local tree="$1" prune="$2" p keep held gone
     mkdir -p "$CLAUDE_DIR"
     # Held paths never come from the remote (an older ccs may have pushed them,
     # and extracting into a linked directory fails). On a mirror restore the
     # local ones are moved aside, since their parent is about to be deleted.
+    held=$(sync_held_paths) \
+        || die "git could not tell which files in $CLAUDE_DIR are ignored — nothing was restored"
     keep=$(mktemp -d)
-    held=$(sync_held_paths)
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         rm -rf "${tree:?}/${p}"
@@ -4727,14 +4886,14 @@ EOF
             # The remote deleted the skill this belongs to: no empty shell of it
             # here, but the snapshot has everything else, so this goes there
             case "$p" in
-                */.git|*/node_modules)
-                    if [ ! -d "$(dirname "${CLAUDE_DIR}/${p}")" ] \
-                        && [ -d "${SYNC_LAST_BACKUP:-/nonexistent}/$(dirname "$p")" ]; then
-                        mv "${keep}/${p}" "${SYNC_LAST_BACKUP}/${p}"
-                        continue
-                    fi
-                    ;;
+                */.git|*/node_modules) gone=$(dirname "$p") ;;
+                *) gone=$(printf '%s' "$p" | cut -d/ -f1,2) ;;
             esac
+            if [ "$gone" != "$p" ] && [ ! -d "${CLAUDE_DIR}/${gone}" ] \
+                && [ -d "${SYNC_LAST_BACKUP:-/nonexistent}/${gone}" ]; then
+                [ -e "${SYNC_LAST_BACKUP}/${p}" ] || mv "${keep}/${p}" "${SYNC_LAST_BACKUP}/${p}"
+                continue
+            fi
             mkdir -p "$(dirname "${CLAUDE_DIR}/${p}")"
             rm -rf "${CLAUDE_DIR:?}/${p}"
             mv "${keep}/${p}" "${CLAUDE_DIR}/${p}"
@@ -4891,6 +5050,7 @@ cmd_sync_init() {
     config_set "_sync" "remote" "$SYNC_REMOTE"
     config_set "_sync" "kind" "$kind"
     SYNC_KIND="$kind"
+    rm -f "$SYNC_LEFT_OUT_FILE" "$SYNC_EXPOSED_FILE"
     sync_clone
 
     info "Sync configured — ${C_BOLD}${kind}${C_RESET} at ${C_CYAN}${SYNC_REMOTE}${C_RESET}"
@@ -4921,6 +5081,8 @@ cmd_sync_push() {
     sync_recover
     sync_rewind
     sync_stage || die "nothing to back up — $CLAUDE_DIR holds none of: $SYNC_PATHS"
+    sync_record_ignored
+    if [ -z "${CCS_SYNC_BATCH:-}" ]; then sync_report_ignored; fi
 
     if [ -z "$force" ]; then
         if ! sync_scan_secrets "$SYNC_DIR"; then
@@ -4928,7 +5090,7 @@ cmd_sync_push() {
         fi
     fi
 
-    sync_git add -A -f
+    sync_git add -A
     local changed=""
     if [ -n "$(sync_git status --porcelain)" ]; then
         if [ -n "$dry" ]; then
@@ -5160,7 +5322,11 @@ cmd_sync_status() {
         trap 'sync_unlock' EXIT
         sync_rewind
         if sync_stage; then
-            sync_git add -A -f >/dev/null 2>&1 || true
+            if [ -n "$SYNC_IGNORED" ]; then
+                printf '  %sIgnored:%s    left out, because a .gitignore excludes it\n' "${C_BOLD}" "${C_RESET}"
+                sync_print_list "$SYNC_IGNORED"
+            fi
+            sync_git add -A >/dev/null 2>&1 || true
             pending=$(sync_git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
             if [ "${pending:-0}" -gt 0 ]; then
                 printf '  %sPending:%s    %s file(s) differ from the remote\n' \
@@ -5175,6 +5341,7 @@ cmd_sync_status() {
                 "${C_BOLD}" "${C_RESET}" "${C_DIM}" "$CLAUDE_DIR" "${C_RESET}"
         fi
     fi
+    sync_report_exposed
     printf '\n'
 }
 
@@ -5257,7 +5424,7 @@ cmd_sync_off() {
     config_set "_sync" "remote" ""
     config_set "_sync" "auto_launch" "false"
     rm -rf "$SYNC_DIR"
-    rm -f "$SYNC_STATE_FILE"
+    rm -f "$SYNC_STATE_FILE" "$SYNC_LEFT_OUT_FILE" "$SYNC_EXPOSED_FILE"
     info "Sync disabled — $CLAUDE_DIR and $SYNC_BACKUP_DIR were left untouched"
 }
 
@@ -5272,8 +5439,9 @@ sync_auto_once() {
     sync_git clean -fdxq >/dev/null 2>&1 || true
     sync_rewind
     sync_stage || return 0
+    sync_record_ignored
     sync_scan_secrets "$SYNC_DIR" 2>/dev/null || return 3
-    sync_git add -A -f
+    sync_git add -A
     if [ -n "$(sync_git status --porcelain)" ]; then
         sync_git commit -q -m "ccs sync from $(uname -n 2>/dev/null || printf 'unknown')"
     fi
@@ -5333,7 +5501,7 @@ sync_run_bounded() {
 # launch, and children run in parallel would race on one working copy — the
 # timeout branch below removes index.lock, which may be a sibling's live lock.
 sync_auto_launch() {
-    local rc=0
+    local rc=0 exposed
     if is_nested; then
         return 0
     fi
@@ -5346,11 +5514,13 @@ sync_auto_launch() {
     fi
     # Another launch is syncing the same files right now
     sync_lock 0 || return 0
+    exposed=$(cat "$SYNC_EXPOSED_FILE" 2>/dev/null) || exposed=""
     CCS_SYNC_BATCH=1
     export CCS_SYNC_BATCH
     sync_run_bounded "$SYNC_TIMEOUT" sync_auto_once || rc=$?
     unset CCS_SYNC_BATCH
     sync_unlock
+    if [ "$(cat "$SYNC_EXPOSED_FILE" 2>/dev/null)" != "$exposed" ]; then sync_report_exposed; fi
     case "$rc" in
         0) ;;
         4) warn "config sync skipped — this machine never synced: run 'ccs sync pull' to take the backup, or 'ccs sync push' to replace it" ;;

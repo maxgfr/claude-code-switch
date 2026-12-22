@@ -3733,38 +3733,157 @@ assert_eq "and released" "false" "$([ -e "$OTHER/.claude-provider/sync-lock" ] &
 rm -rf "$NM_DIR"
 teardown
 
-# -- Files a .gitignore hides are part of the backup too --
-# `git add -A` skipped them without a word, the push reported success, and the
-# next mirror pull deleted them. A checkout's own .git was deleted as well.
+# -- Files a .gitignore excludes stay on this machine --
+# `git add -A` skipped them without a word and the next mirror pull deleted
+# them. `git add -f` then published the .env a skill ignores on purpose. They
+# are neither published nor deleted, and every path says so somewhere.
 printf '\033[1m[regression: sync and ignored files]\033[0m\n'
 sync_setup
 make_claude_home
-TOOL="$CLAUDE_HOME/skills/tool"
-mkdir -p "$TOOL/dist" "$TOOL/node_modules/dep"
-printf 'dist/\nnode_modules/\n' > "$TOOL/.gitignore"
+# Rules like these are per user: the suite's git config, for this block only
+GLOBAL_BEFORE="$GIT_CONFIG_GLOBAL"
+cp "$GIT_CONFIG_GLOBAL" "$TEST_CONFIG_DIR/gitconfig"
+export GIT_CONFIG_GLOBAL="$TEST_CONFIG_DIR/gitconfig"
+printf '*.secret\n' > "$TEST_CONFIG_DIR/global-ignore"
+git config --global core.excludesFile "$TEST_CONFIG_DIR/global-ignore"
+TOOL="$CLAUDE_HOME/skills/my tool"
+mkdir -p "$TOOL/dist" "$TOOL/données/copy" "$TOOL/node_modules/dep"
+printf 'dist/\nnode_modules/\n.env\ndonnées/\n' > "$TOOL/.gitignore"
+printf 'DATABASE_URL=postgres://admin:hunter2@db/prod\n' > "$TOOL/.env"
 printf 'built\n' > "$TOOL/dist/tool.js"
+printf 'clients\n' > "$TOOL/données/clients.csv"
+printf 'pin\n' > "$TOOL/card.secret"
 printf 'dep\n' > "$TOOL/node_modules/dep/index.js"
+printf 'the skill\n' > "$TOOL/SKILL.md"
+printf 'x\n' > "$TOOL/.hidden"
 ( cd "$TOOL" && git init -q -b main . && git add -A >/dev/null 2>&1 &&
   git -c user.email=t@t -c user.name=t commit -qm "local work" >/dev/null 2>&1 )
+# A repository inside an ignored folder: two reasons to stay, moved only once
+git init -q -b main "$TOOL/données/copy"
 sync_init_repo
-"$CCS" sync push >/dev/null 2>&1
-assert_contains "an ignored file is backed up" "./skills/tool/dist/tool.js" "$(remote_files)"
-assert_not_contains "node_modules is not" "node_modules" "$(remote_files)"
-assert_contains "and status agrees" "nothing to push" "$("$CCS" sync status)"
+out=$("$CCS" sync push 2>&1)
+files=$(remote_files)
+assert_contains "the skill is published" "./skills/my tool/SKILL.md" "$files"
+assert_contains "with its dotfiles" "./skills/my tool/.hidden" "$files"
+assert_not_contains "but not the .env its .gitignore excludes" "/.env" "$files"
+assert_not_contains "nor a file the user's global rules exclude" "card.secret" "$files"
+assert_not_contains "nor an ignored directory" "clients.csv" "$files"
+assert_not_contains "nor node_modules" "node_modules" "$files"
+assert_not_contains "nor a build output, wanted or not" "tool.js" "$files"
+for f in .env card.secret données dist; do
+    assert_contains "the push names $f" "skills/my tool/$f" "$out"
+done
+assert_contains "and says how to include one" "un-ignore" "$out"
+assert_not_contains "without crying leak" "published by an earlier sync" "$out"
+out=$("$CCS" sync status 2>&1)
+assert_contains "status has nothing to push" "nothing to push" "$out"
+assert_contains "and names what is left out" "skills/my tool/dist" "$out"
+assert_contains "so does doctor" "skills/my tool/dist" "$("$CCS" doctor 2>&1 || true)"
 "$CCS" sync pull >/dev/null 2>&1
-assert_eq "a pull keeps the ignored file" "built" "$(cat "$TOOL/dist/tool.js" 2>/dev/null)"
+assert_eq "a pull keeps the .env" "DATABASE_URL=postgres://admin:hunter2@db/prod" "$(cat "$TOOL/.env" 2>/dev/null)"
+assert_eq "the build output" "built" "$(cat "$TOOL/dist/tool.js" 2>/dev/null)"
+assert_eq "the data" "clients" "$(cat "$TOOL/données/clients.csv" 2>/dev/null)"
+assert_eq "the repository among them" "true" "$([ -d "$TOOL/données/copy/.git" ] && echo true || echo false)"
+assert_eq "the globally ignored file" "pin" "$(cat "$TOOL/card.secret" 2>/dev/null)"
 assert_eq "the installed dependencies" "dep" "$(cat "$TOOL/node_modules/dep/index.js" 2>/dev/null)"
 assert_contains "and the history of a checkout" "local work" "$(git -C "$TOOL" log --format=%s 2>&1)"
+"$CCS" sync pull --additive >/dev/null 2>&1
+assert_eq "an additive pull too" "built" "$(cat "$TOOL/dist/tool.js" 2>/dev/null)"
+
+# The automatic path: same files left out, and a trace, as it prints nothing
+AUTO_BIN="$TEST_CONFIG_DIR/bin"
+mkdir -p "$AUTO_BIN"
+printf '#!/bin/sh\n' > "$AUTO_BIN/claude"
+chmod +x "$AUTO_BIN/claude"
+"$CCS" sync auto on >/dev/null 2>&1
+rm "$TEST_CONFIG_DIR/.claude-provider/sync-left-out"
+printf 'v2\n' > "$TOOL/SKILL.md"
+printf 'KEY=1\n' > "$CLAUDE_HOME/skills/demo/.env"
+printf '.env\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+PATH="$AUTO_BIN:$PATH" "$CCS" -p hi >/dev/null 2>&1
+assert_eq "auto sync publishes the change" "v2" \
+    "$(git -C "$TEST_CONFIG_DIR/remote.git" show "HEAD:skills/my tool/SKILL.md")"
+assert_not_contains "and no ignored file" ".env" "$(remote_files)"
+out=$("$CCS" doctor 2>&1 || true)
+assert_contains "which doctor then names" "skills/demo/.env" "$out"
+
+# A linked skill: the rule sits at the root of its checkout, above the link
+REPO="$TEST_CONFIG_DIR/checkout"
+mkdir -p "$REPO/skills/linked/build"
+git init -q -b main "$REPO"
+printf '.env\nbuild/\n' > "$REPO/.gitignore"
+printf 'TOKEN=abc\n' > "$REPO/skills/linked/.env"
+printf 'L\n' > "$REPO/skills/linked/SKILL.md"
+printf 'tracked\n' > "$REPO/skills/linked/build/run.sh"
+git -C "$REPO" add -f skills/linked/build/run.sh
+ln -s "$REPO/skills/linked" "$CLAUDE_HOME/skills/linked"
+out=$("$CCS" sync push 2>&1)
+assert_contains "a linked skill is published" "./skills/linked/SKILL.md" "$(remote_files)"
+assert_contains "with an ignored file its checkout tracks" "./skills/linked/build/run.sh" "$(remote_files)"
+assert_not_contains "without the .env its checkout ignores" "linked/.env" "$(remote_files)"
+assert_contains "which is named" "skills/linked/.env" "$out"
+
+# A skill deleted on another machine goes away here, its ignored files included:
+# the snapshot has them
 OTHER="$TEST_CONFIG_DIR/other-home"
 mkdir -p "$OTHER"
 HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
 HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
-rm -rf "$OTHER/.claude/skills/tool"
+rm -rf "$OTHER/.claude/skills/my tool"
 HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
 "$CCS" sync pull >/dev/null 2>&1
 assert_eq "a skill deleted elsewhere goes away entirely" "false" "$([ -e "$TOOL" ] && echo true || echo false)"
-assert_contains "with its history in the snapshot" "local work" \
-    "$(git -C "$(find "$TEST_CONFIG_DIR/.claude-provider/sync-backup" -mindepth 1 -maxdepth 1 | sort | tail -n 1)/skills/tool" log --format=%s 2>&1)"
+SNAP="$(find "$TEST_CONFIG_DIR/.claude-provider/sync-backup" -mindepth 1 -maxdepth 1 | sort | tail -n 1)/skills/my tool"
+assert_contains "with its history in the snapshot" "local work" "$(git -C "$SNAP" log --format=%s 2>&1)"
+assert_eq "and its .env" "DATABASE_URL=postgres://admin:hunter2@db/prod" "$(cat "$SNAP/.env" 2>/dev/null)"
+export GIT_CONFIG_GLOBAL="$GLOBAL_BEFORE"
+teardown
+
+# What an older ccs had published: gone from the next commit, still in history
+printf '\033[1m[regression: ignored files published before]\033[0m\n'
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    printf 'TOKEN=abc\n' > "$CLAUDE_HOME/skills/demo/.env"
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    "$CCS" sync push >/dev/null 2>&1
+    assert_contains "$kind: the file is on the remote" ".env" "$(remote_files)"
+    printf '.env\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+    if [ "$kind" = "repo" ]; then
+        out=$("$CCS" sync push 2>&1)
+    else
+        "$CCS" sync auto on >/dev/null 2>&1
+        mkdir -p "$TEST_CONFIG_DIR/bin"
+        printf '#!/bin/sh\n' > "$TEST_CONFIG_DIR/bin/claude"
+        chmod +x "$TEST_CONFIG_DIR/bin/claude"
+        out=$(PATH="$TEST_CONFIG_DIR/bin:$PATH" "$CCS" -p hi 2>&1)
+    fi
+    assert_not_contains "$kind: it is removed once ignored" ".env" "$(remote_files)"
+    assert_contains "$kind: the user hears about it" "skills/demo/.env" "$out"
+    assert_contains "$kind: and that history keeps it" "not from the history" "$out"
+    assert_contains "$kind: status still says so later" "not from the history" "$("$CCS" sync status 2>&1)"
+    assert_eq "$kind: the file is still here" "TOKEN=abc" "$(cat "$CLAUDE_HOME/skills/demo/.env" 2>/dev/null)"
+    teardown
+done
+
+# The scan reads what gets committed: all of it, binary-looking files included
+printf '\033[1m[regression: the secret scan covers the commit]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+mkdir -p "$CLAUDE_HOME/skills/demo/nested/.conf"
+git init -q -b main "$CLAUDE_HOME/skills/demo/nested"
+KEY=sk-ant-api03-abcdefghijklmnopqrstuvwxyz
+printf 'k %s\n' "$KEY" > "$CLAUDE_HOME/skills/demo/nested/.conf/.keys"
+printf 'caf\351 %s\n' "$KEY" > "$CLAUDE_HOME/skills/demo/latin1.md"
+printf 'a\000b %s\n' "$KEY" > "$CLAUDE_HOME/skills/demo/state.db"
+out=$(LC_ALL=en_US.UTF-8 "$CCS" sync push 2>&1 || true)
+assert_contains "a dotfile of a nested repository is scanned" "nested/.conf/.keys:1" "$out"
+assert_contains "a Latin-1 file" "latin1.md:1" "$out"
+assert_contains "and a file with a NUL" "state.db:1" "$out"
+printf 'nested/\nlatin1.md\nstate.db\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+assert_exit "an ignored file does not block the push: it is not in it" "0" "$CCS" sync push
 teardown
 
 # -- What leaves the machine, and what a remote may bring in --

@@ -414,10 +414,17 @@ config.
   itself a link (`CLAUDE.md`, `settings.json` from a dotfiles checkout) is held the same way. `sync_apply` removes
   held paths from the incoming tree in both modes (bsdtar also refuses to extract into a linked
   directory) and moves the local ones aside around a mirror's `rm -rf`
-- **Staging is always `git add -A -f`.** A skill's `.gitignore` (or the user's global one) used to
-  hide files from the push without a word, and the next mirror pull deleted them. Only a nested
-  `.git` and `node_modules` stay behind: never pushed, held on this machine, and moved to the
-  snapshot when the remote deleted the skill they belong to
+- **Never `git add -f`: ignored files are left out, named and held.** Plain `git add -A` hid them
+  without a word and the next mirror pull deleted them; `-f` published the `.env` a skill ignores
+  on purpose. `sync_stage` removes them from the staged tree itself (`SYNC_IGNORED`), so what is
+  scanned for secrets is exactly what is committed, and `sync_held_paths` keeps them through a
+  restore, like a nested `.git` and `node_modules`. When the remote deleted the skill they belong
+  to, they stay in the snapshot. A linked skill also follows the rules of its checkout
+  (`sync_ignored_in_links`). The list comes from `git ls-files`, not `check-ignore --stdin`, which
+  misses accented names that `tar` wrote decomposed on macOS
+- **The automatic paths print nothing, so they leave files**: `sync-left-out` (the last list) and
+  `sync-exposed` (ignored files the remote's history holds), read by `sync status` and `doctor`.
+  `sync init` clears both
 - **One snapshot directory per restore.** `sync_backup_claude` stamps to the second and used to
   reuse the directory for two restores in the same second; the second extraction met the first
   one's files and tar's failure ended ccs mid-restore under `set -e`. It now suffixes `-2`, `-3`…
@@ -467,7 +474,8 @@ config.
 - **One sync at a time** (`sync_lock`, `$SYNC_LOCK_DIR`, a directory with the owner's pid): staging
   while another process restores would publish the half-written state. The auto path skips when it
   is taken, the commands wait 30 s, a lock whose pid is dead is taken over
-- `sync_scan_secrets` gates every push (`--force` overrides). It prints the file, the line and 12
+- `sync_scan_secrets` gates every push (`--force` overrides). It reads every byte (`grep -a`, C locale): `-I`
+  skipped a file with a key for one Latin-1 letter. It prints the file, the line and 12
   characters: its output reaches terminals and agents, so it must not repeat the secret. In the auto path it returns 3 and the
   launch continues
 - **A remote names paths, not just files.** In gist mode `%2F` decodes to `/`, so an entry called

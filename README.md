@@ -861,6 +861,17 @@ Three things happen on the way out, so the config actually works when it lands:
 - **ccs's own hook entries are stripped** from `settings.json` and re-attached from local state on
   pull, so you never inherit hooks pointing at scripts your machine does not have.
 
+**What a `.gitignore` excludes stays on this machine.** A skill's own rules, those of the checkout
+it is linked from and your global ones all count: a `.env`, a data folder or a virtualenv is never
+published, and a pull never deletes it. `ccs sync push` lists what it left out; `ccs sync status` and
+`ccs doctor` show it too, for the automatic syncs. The cost: an ignored `dist/` does not reach your
+other machines either. If you want one to, un-ignore it in that skill's `.gitignore`
+(`!dist/`). A `.git` or `node_modules` directory is never published, whatever the rules say.
+
+If an earlier sync had already published an ignored file, the next push removes it from the current
+version and says so — but **the history of the gist or repo keeps it**. Change every secret in it,
+and to erase it delete that remote and `ccs sync init` a new one.
+
 A **secret scan** runs before every push and refuses to publish anything shaped like a credential
 (`sk-ant-…`, GitHub, GitLab, Slack, npm, Google and AWS tokens, private key blocks, an `apiKey`
 field). It names the file and line, not the secret. `--force` overrides it.
