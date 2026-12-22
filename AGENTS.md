@@ -410,9 +410,14 @@ config.
   allow-listed directory that is a symlink to an existing target. Pushed by content (`tar -ch`),
   such a skill used to come back as a frozen copy on the very machine it was linked on — at
   every pull, so a SessionStart pull hook detached every linked skill from its checkout. A link
-  whose target is gone is not held: on a new machine the copy is the point. `sync_apply` removes
+  whose target is gone is not held: on a new machine the copy is the point. A top-level path that is
+  itself a link (`CLAUDE.md`, `settings.json` from a dotfiles checkout) is held the same way. `sync_apply` removes
   held paths from the incoming tree in both modes (bsdtar also refuses to extract into a linked
   directory) and moves the local ones aside around a mirror's `rm -rf`
+- **Staging is always `git add -A -f`.** A skill's `.gitignore` (or the user's global one) used to
+  hide files from the push without a word, and the next mirror pull deleted them. Only a nested
+  `.git` and `node_modules` stay behind: never pushed, held on this machine, and moved to the
+  snapshot when the remote deleted the skill they belong to
 - **One snapshot directory per restore.** `sync_backup_claude` stamps to the second and used to
   reuse the directory for two restores in the same second; the second extraction met the first
   one's files and tar's failure ended ccs mid-restore under `set -e`. It now suffixes `-2`, `-3`…
@@ -443,7 +448,27 @@ config.
   there, and bsdtar will not extract through a directory symlink. Under `set -e` that ended the
   `SYNC_PATHS` loop midway — every later path skipped, hooks never reattached, temp tree leaked —
   so the failure is now reported per path and the loop continues
-- `sync_scan_secrets` gates every push (`--force` overrides). In the auto path it returns 3 and the
+- **`HEAD` is not what `~/.claude` holds.** A push that folds in another machine's commit leaves
+  `HEAD` ahead of the local files; staging over it read the missing files as deletions and the next
+  push published them. `refs/ccs/local` (the commit in step with `~/.claude`) is where
+  `sync_rewind` goes before every `sync_stage`; `refs/ccs/pushed` (the last such commit on the
+  remote) is where `sync_fetch_rebase` starts replaying. Both are set by `sync_mark` only, are never
+  pushed, and may be absent (older working copy: `HEAD`, as before). `sync_restore` is the one way
+  from `HEAD` to `~/.claude`, and in the auto path it comes *before* the push, so a failed push
+  leaves nothing ahead
+- **A new machine is not a newer version.** `sync_never_synced` (remote has commits, no
+  `sync-state` here) stops the automatic paths: the first launch with `auto on` used to publish a
+  bare `~/.claude` as the deletion of everything. The explicit `sync push` still replaces the remote
+- **The SessionStart hook runs `sync pull` with `CCS_SYNC_BATCH=1`, which means `sync_auto_once`.** A
+  plain mirror there threw away every edit made since the last push. Decided in `cmd_sync_pull`,
+  not in the generated script, so hooks installed by an older ccs are fixed too
+- **A conflict on `sync pull` resolves to the remote.** `push` sends people to `pull` on a conflict,
+  and `pull` used to refuse for the same reason. The local version is in the snapshot
+- **One sync at a time** (`sync_lock`, `$SYNC_LOCK_DIR`, a directory with the owner's pid): staging
+  while another process restores would publish the half-written state. The auto path skips when it
+  is taken, the commands wait 30 s, a lock whose pid is dead is taken over
+- `sync_scan_secrets` gates every push (`--force` overrides). It prints the file, the line and 12
+  characters: its output reaches terminals and agents, so it must not repeat the secret. In the auto path it returns 3 and the
   launch continues
 - **A remote names paths, not just files.** In gist mode `%2F` decodes to `/`, so an entry called
   `..%2F..%2F.bashrc` used to walk out of the staging tree and write there — before `sync import`
@@ -460,10 +485,11 @@ config.
   works on a fresh machine
 - **The budget must not cost files.** `sync_apply` removes an allow-listed path before extracting
   it, so a watchdog `TERM` landing in that window deletes part of `~/.claude` and nothing puts it
-  back — on an ordinary launch, reported only as "config sync timed out". `sync_auto_once` touches
-  `$SYNC_CRITICAL_FILE` for the duration of the rewrite and `sync_run_bounded` waits rather than
-  kills while it exists, up to a ceiling twelve times the budget. A marker left by a run that was
-  killed anyway is cleared at the start of the next one
+  back — on an ordinary launch, reported only as "config sync timed out". `sync_restore` writes
+  the commit it restores to `$SYNC_CRITICAL_FILE` for the duration of the rewrite and
+  `sync_run_bounded` waits rather than kills while it exists, up to a ceiling twelve times the
+  budget. A marker left by a run that was killed anyway makes the next sync finish that restore
+  (`sync_recover`) before it stages anything
 - **Nested launches skip the auto sync.** `sync_auto_launch` returns at once when `is_nested`:
   the session that started ccs synced at its own launch, and parallel children raced on one
   working copy — the timeout branch's `rm -f .git/index.lock` could remove a sibling's live lock.
@@ -474,9 +500,11 @@ config.
   and ignores every failure. The watchdog ticks every 0.1 s (`sleep 0.1` is not POSIX but GNU,
   BSD/macOS and busybox take it; a refusal falls back to 1 s), so a 50 ms sync costs the launch
   50 ms, not a full second
-- `include_ccs=true` publishes `~/.claude-provider/config` with every `api_key=` blanked and the
-  `[_sync]` section stripped. On the way back, `sync_merge_ccs_config` writes an `api_key` only when
-  the local one is empty — a pull must never cost a key
+- `include_ccs=true` publishes `~/.claude-provider/config` with every `api_key=` blanked — a
+  commented-out one too — and the `[_sync]` section stripped. On the way back, `sync_merge_ccs_config` writes an `api_key` only when
+  the local one is empty — a pull must never cost a key. `sync import --with-ccs` passes `foreign`:
+  the `base_url` of a provider with a local key is then kept, or an imported config could have that
+  key sent to an endpoint of its choosing. `sync_materialize` skips symlinks for the same reason
 - `test.sh` runs the whole sync suite against a `git init --bare` repo over `file://`: no network,
   no real `gh` — the two `gh`-backed inits are covered by a stub that returns a local bare repo, so
   the flags ccs passes (`--private`, and never `--public`) are asserted along with the

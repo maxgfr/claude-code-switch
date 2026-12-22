@@ -853,7 +853,8 @@ Three things happen on the way out, so the config actually works when it lands:
 - **Symlinks are dereferenced.** A `skills/` directory full of links into another checkout is
   copied by content — otherwise the other machine gets dangling links. On the way back, a link
   whose target exists is **left a link**: that checkout is the skill's source of truth, and a pull
-  never freezes it into a copy. Only where the target is missing — a new machine — does the
+  never freezes it into a copy. The same goes for a `CLAUDE.md` or `settings.json` linked from
+  your dotfiles. Only where the target is missing — a new machine — does the
   backed-up copy take its place.
 - **`$HOME` is replaced by a placeholder** in every text file, and restored on pull. A `statusLine`
   command or a hook path survives a move to a machine with a different home directory.
@@ -861,7 +862,8 @@ Three things happen on the way out, so the config actually works when it lands:
   pull, so you never inherit hooks pointing at scripts your machine does not have.
 
 A **secret scan** runs before every push and refuses to publish anything shaped like a credential
-(`sk-ant-…`, `ghp_…`, AWS keys, private key blocks, an `apiKey` field). `--force` overrides it.
+(`sk-ant-…`, GitHub, GitLab, Slack, npm, Google and AWS tokens, private key blocks, an `apiKey`
+field). It names the file and line, not the secret. `--force` overrides it.
 
 ### Gist or repo
 
@@ -880,6 +882,11 @@ A pull **mirrors** the remote: a file deleted there is deleted here. `--additive
 `~/.claude-provider/sync-backup/<timestamp>/` before a single byte is written, and
 `ccs sync pull --dry-run` shows the change first.
 
+Two machines can push in turn: a push folds the other one's changes in and never undoes them. When
+both changed the same lines, `push` refuses; `ccs sync pull` then takes the remote's version and
+leaves yours in the snapshot. `sync import` treats what it reads as someone else's: symlinks in it
+are ignored, and `--with-ccs` never changes the endpoint of a provider you have a key for.
+
 ### Automatic sync
 
 **Manual by default.** Two opt-in triggers:
@@ -888,6 +895,10 @@ A pull **mirrors** the remote: a file deleted there is deleted here. `--additive
 ccs sync auto on      # sync at the start of every `ccs` launch
 ccs sync hooks on     # sync on Claude Code session start / end
 ```
+
+Both sync **both ways**: what you changed here is pushed, what another machine pushed is restored,
+so an edit made between two sessions is never lost. On a machine that has never synced they do
+nothing until you have run `ccs sync pull` (or `push`) once, and only one sync runs at a time.
 
 `auto on` gets a five-second budget and can never stop Claude Code from starting: an unreachable
 remote, a conflicting history or a detected secret produces a warning and the launch continues.
@@ -908,7 +919,7 @@ Off by default. Turn it on to carry your providers, models and context pins acro
 include_ccs=true
 ```
 
-Every `api_key=` is blanked before the file leaves the machine, and the `[_sync]` section itself is
+Every `api_key=` — commented out or not — is blanked before the file leaves the machine, and the `[_sync]` section itself is
 stripped so nobody importing your config ends up pointing at your remote. On the way back in, a key
 is only ever written when the local one is empty — **a pull can never cost you an API key**.
 

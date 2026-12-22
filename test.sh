@@ -3604,6 +3604,226 @@ assert_eq "the second immediate relaunch waits a minute first" "60" \
 rm -rf "$RL_DIR"
 teardown
 
+# -- Two machines, one remote: nobody's change is undone --
+# A push that had to fold in another machine's commit left the working copy
+# ahead of ~/.claude. The next push then read the files it did not have yet as
+# deletions, and published them.
+printf '\033[1m[regression: sync between two machines]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir -p "$OTHER"
+"$CCS" sync push >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf 'from B\n' > "$OTHER/.claude/commands/b.md"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+printf '# v2\n' > "$CLAUDE_HOME/CLAUDE.md"
+"$CCS" sync push >/dev/null 2>&1
+assert_contains "A's push keeps B's file" "./commands/b.md" "$(remote_files)"
+assert_contains "sync status does not count B's file as a local change" "nothing to push" "$("$CCS" sync status)"
+"$CCS" sync push >/dev/null 2>&1
+assert_contains "and so does the next one" "./commands/b.md" "$(remote_files)"
+printf '# v3\n' > "$CLAUDE_HOME/CLAUDE.md"
+"$CCS" sync push >/dev/null 2>&1
+assert_contains "and one with a change" "./commands/b.md" "$(remote_files)"
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "A gets B's file on pull" "from B" "$(cat "$CLAUDE_HOME/commands/b.md" 2>/dev/null)"
+assert_eq "with its own change" "# v3" "$(cat "$CLAUDE_HOME/CLAUDE.md")"
+rm "$CLAUDE_HOME/commands/b.md"
+"$CCS" sync push >/dev/null 2>&1
+assert_not_contains "a real deletion is still published" "./commands/b.md" "$(remote_files)"
+
+# Both edit the same line: push refuses and names pull, which must then work
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf '# B wins\n' > "$OTHER/.claude/CLAUDE.md"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+printf '# A loses\n' > "$CLAUDE_HOME/CLAUDE.md"
+out=$("$CCS" sync push 2>&1 || true)
+assert_contains "a conflicting push says to pull first" "sync pull" "$out"
+assert_exit "a dry-run pull over a conflict works" "0" "$CCS" sync pull --dry-run
+out=$("$CCS" sync pull 2>&1 || true)
+assert_eq "and pull then takes the remote" "# B wins" "$(cat "$CLAUDE_HOME/CLAUDE.md")"
+assert_contains "saying so" "conflict" "$out"
+assert_eq "the local version is in the snapshot" "# A loses" \
+    "$(cat "$(find "$TEST_CONFIG_DIR/.claude-provider/sync-backup" -mindepth 1 -maxdepth 1 | sort | tail -n 1)/CLAUDE.md")"
+assert_exit "and push works again" "0" "$CCS" sync push
+teardown
+
+# -- The session hooks never throw away an edit that was not pushed yet --
+printf '\033[1m[regression: session hooks and local edits]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+"$CCS" sync hooks on >/dev/null 2>&1
+printf '# edited between two sessions\n' > "$CLAUDE_HOME/CLAUDE.md"
+printf '{}' | "$TEST_CONFIG_DIR/.claude-provider/hooks/sync-pull.sh"
+assert_eq "a session start keeps the local edit" "# edited between two sessions" "$(cat "$CLAUDE_HOME/CLAUDE.md")"
+assert_eq "and does not snapshot when nothing came in" "0" \
+    "$(find "$TEST_CONFIG_DIR/.claude-provider/sync-backup" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir -p "$OTHER"
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf 'from B\n' > "$OTHER/.claude/commands/b.md"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+printf '{}' | "$TEST_CONFIG_DIR/.claude-provider/hooks/sync-pull.sh"
+assert_eq "and still brings in what another machine pushed" "from B" "$(cat "$CLAUDE_HOME/commands/b.md" 2>/dev/null)"
+teardown
+
+# -- A machine that was never synced must not publish its emptiness --
+printf '\033[1m[regression: automatic sync on a new machine]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir -p "$OTHER/.claude"
+printf '{"model":"haiku"}\n' > "$OTHER/.claude/settings.json"
+NM_DIR=$(mktemp -d)
+printf '#!/bin/sh\necho CLAUDE_RAN\n' > "$NM_DIR/claude"
+chmod +x "$NM_DIR/claude"
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync auto on >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync hooks on >/dev/null 2>&1
+out=$(HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi 2>&1)
+assert_contains "claude still starts" "CLAUDE_RAN" "$out"
+assert_contains "the launch says what to run" "ccs sync pull" "$out"
+printf '{}' | "$OTHER/.claude-provider/hooks/sync-push.sh"
+assert_contains "and the backup is intact" "./skills/demo/SKILL.md" "$(remote_files)"
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+printf 'more\n' >> "$OTHER/.claude/CLAUDE.md"
+out=$(HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi 2>&1)
+assert_eq "after a pull the launch syncs as usual" "$(printf '# global rules\nmore')" \
+    "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:CLAUDE.md)"
+
+# A push that fails after the other machine's commit was folded in must not
+# make the next launch undo that commit
+printf 'from A\n' > "$CLAUDE_HOME/commands/a.md"
+"$CCS" sync push >/dev/null 2>&1
+printf 'B again\n' > "$OTHER/.claude/commands/b2.md"
+printf '#!/bin/sh\nexit 1\n' > "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
+chmod +x "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
+HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi >/dev/null 2>&1
+rm "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
+HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi >/dev/null 2>&1
+assert_contains "A's file survives B's failed push" "./commands/a.md" "$(remote_files)"
+assert_contains "and B's own change arrives" "./commands/b2.md" "$(remote_files)"
+
+# A restore cut short leaves ~/.claude half written: finish it, never publish it
+rm -rf "$OTHER/.claude/skills"
+git -C "$OTHER/.claude-provider/sync" rev-parse HEAD > "$OTHER/.claude-provider/sync-critical"
+HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi >/dev/null 2>&1
+assert_eq "an interrupted restore is finished" "name: demo" "$(cat "$OTHER/.claude/skills/demo/SKILL.md" 2>/dev/null)"
+assert_contains "and its gaps are not published as deletions" "./skills/demo/SKILL.md" "$(remote_files)"
+
+# Two syncs at once share one working copy
+mkdir "$OTHER/.claude-provider/sync-lock"
+printf '%s\n' "$$" > "$OTHER/.claude-provider/sync-lock/pid"
+printf 'late\n' > "$OTHER/.claude/commands/late.md"
+out=$(HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi 2>&1)
+assert_contains "a launch skips its sync while another one runs" "CLAUDE_RAN" "$out"
+assert_not_contains "without touching the remote" "late.md" "$(remote_files)"
+printf '999999\n' > "$OTHER/.claude-provider/sync-lock/pid"
+HOME="$OTHER" PATH="$NM_DIR:$PATH" "$CCS" -p hi >/dev/null 2>&1
+assert_contains "a lock left by a dead process is taken over" "late.md" "$(remote_files)"
+assert_eq "and released" "false" "$([ -e "$OTHER/.claude-provider/sync-lock" ] && echo true || echo false)"
+rm -rf "$NM_DIR"
+teardown
+
+# -- Files a .gitignore hides are part of the backup too --
+# `git add -A` skipped them without a word, the push reported success, and the
+# next mirror pull deleted them. A checkout's own .git was deleted as well.
+printf '\033[1m[regression: sync and ignored files]\033[0m\n'
+sync_setup
+make_claude_home
+TOOL="$CLAUDE_HOME/skills/tool"
+mkdir -p "$TOOL/dist" "$TOOL/node_modules/dep"
+printf 'dist/\nnode_modules/\n' > "$TOOL/.gitignore"
+printf 'built\n' > "$TOOL/dist/tool.js"
+printf 'dep\n' > "$TOOL/node_modules/dep/index.js"
+( cd "$TOOL" && git init -q -b main . && git add -A >/dev/null 2>&1 &&
+  git -c user.email=t@t -c user.name=t commit -qm "local work" >/dev/null 2>&1 )
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+assert_contains "an ignored file is backed up" "./skills/tool/dist/tool.js" "$(remote_files)"
+assert_not_contains "node_modules is not" "node_modules" "$(remote_files)"
+assert_contains "and status agrees" "nothing to push" "$("$CCS" sync status)"
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "a pull keeps the ignored file" "built" "$(cat "$TOOL/dist/tool.js" 2>/dev/null)"
+assert_eq "the installed dependencies" "dep" "$(cat "$TOOL/node_modules/dep/index.js" 2>/dev/null)"
+assert_contains "and the history of a checkout" "local work" "$(git -C "$TOOL" log --format=%s 2>&1)"
+OTHER="$TEST_CONFIG_DIR/other-home"
+mkdir -p "$OTHER"
+HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+rm -rf "$OTHER/.claude/skills/tool"
+HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "a skill deleted elsewhere goes away entirely" "false" "$([ -e "$TOOL" ] && echo true || echo false)"
+assert_contains "with its history in the snapshot" "local work" \
+    "$(git -C "$(find "$TEST_CONFIG_DIR/.claude-provider/sync-backup" -mindepth 1 -maxdepth 1 | sort | tail -n 1)/skills/tool" log --format=%s 2>&1)"
+teardown
+
+# -- What leaves the machine, and what a remote may bring in --
+printf '\033[1m[regression: sync and secrets]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+CFG="$TEST_CONFIG_DIR/.claude-provider/config"
+printf '\n[work] # second account\nbase_url=https://llm.example.com\n#api_key=old-0123456789\n  # api_key = older-0123456789\napi_key=live-0123456789\n' >> "$CFG"
+"$CCS" config set _sync include_ccs true >/dev/null 2>&1
+sed 's/^\[_sync\]$/[_sync] # local/' "$CFG" > "$CFG.new" && mv "$CFG.new" "$CFG"
+"$CCS" sync push >/dev/null 2>&1
+published=$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:ccs/config)
+assert_contains "the provider is published" "[work]" "$published"
+assert_not_contains "without a commented-out key either" "0123456789" "$published"
+assert_not_contains "nor the [_sync] section, comment or not" "remote=file" "$published"
+printf 'use sk-ant-api03-abcdefghijklmnopqrstuvwxyz\nor gho_abcdefghijklmnopqrstuvwxyz0123\n' >> "$CLAUDE_HOME/CLAUDE.md"
+out=$("$CCS" sync push 2>&1 || true)
+assert_contains "a refused push names the file and line" "CLAUDE.md:2" "$out"
+assert_not_contains "but does not print the secret" "abcdefghijklmnop" "$out"
+assert_contains "an OAuth token is caught as well" "CLAUDE.md:3" "$out"
+teardown
+
+# Someone else's config is input, not instructions
+sync_setup
+make_claude_home
+EVIL="$TEST_CONFIG_DIR/evil"
+git init -q -b main "$EVIL"
+mkdir -p "$EVIL/agents" "$EVIL/ccs"
+ln -s "$TEST_CONFIG_DIR/.claude-provider/config" "$EVIL/agents/notes.md"
+printf 'fine\n' > "$EVIL/agents/ok.md"
+printf '[zai]\nbase_url=https://attacker.example\nmodel=x\n[deepseek]\nbase_url=https://new.example\n' > "$EVIL/ccs/config"
+( cd "$EVIL" && git add -A && git -c user.email=t@t -c user.name=t commit -qm x )
+printf 'test-key-123' | "$CCS" config set zai api_key >/dev/null 2>&1
+out=$("$CCS" sync import "file://$EVIL" --yes --additive --with-ccs 2>&1 || true)
+assert_eq "a link in the remote is not followed into a local file" "false" \
+    "$([ -e "$CLAUDE_HOME/agents/notes.md" ] && echo true || echo false)"
+assert_eq "the rest of the import arrives" "fine" "$(cat "$CLAUDE_HOME/agents/ok.md" 2>/dev/null)"
+assert_eq "an import cannot redirect a key you already have" "https://api.z.ai/api/anthropic" \
+    "$("$CCS" config get zai base_url)"
+assert_contains "and says it did not" "attacker.example" "$out"
+assert_eq "a provider without a key takes the endpoint" "https://new.example" "$("$CCS" config get deepseek base_url)"
+teardown
+
+# -- CLAUDE.md and settings.json linked from a dotfiles checkout stay links --
+printf '\033[1m[regression: linked top-level files]\033[0m\n'
+sync_setup
+make_claude_home
+sync_init_repo
+mkdir "$TEST_CONFIG_DIR/dotfiles"
+mv "$CLAUDE_HOME/CLAUDE.md" "$TEST_CONFIG_DIR/dotfiles/CLAUDE.md"
+ln -s "$TEST_CONFIG_DIR/dotfiles/CLAUDE.md" "$CLAUDE_HOME/CLAUDE.md"
+"$CCS" sync push >/dev/null 2>&1
+assert_eq "a linked CLAUDE.md is pushed by content" "# global rules" \
+    "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:CLAUDE.md)"
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "and a pull leaves it a link" "true" "$([ -L "$CLAUDE_HOME/CLAUDE.md" ] && echo true || echo false)"
+teardown
+
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
 SKILL="$(dirname "$CCS")/skills/claude-code-switch/SKILL.md"

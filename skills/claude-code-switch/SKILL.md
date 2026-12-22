@@ -154,9 +154,12 @@ The default scope excludes transcripts and history. Review the dry run and inclu
   `sync push`, `sync pull` (mirror rewrite of `~/.claude`), `sync import`.
 - Preview with `ccs sync push --dry-run` and `ccs sync pull --dry-run`. Every
   restore snapshots `~/.claude` into `~/.claude-provider/sync-backup/` first.
-- `ccs sync auto on` syncs on each `ccs` launch and only rewrites `~/.claude`
-  when another machine pushed. `ccs sync hooks on` runs a full pull at every
-  session start — heavier, prefer `auto`.
+- `ccs sync auto on` syncs on each `ccs` launch, `ccs sync hooks on` at every
+  session start and end. Both push local edits and rewrite `~/.claude` only when
+  another machine pushed. On a new machine run `ccs sync pull` once first.
+- `sync push` refused over a conflict: `sync pull` takes the remote's version
+  (local one kept in the snapshot). Refused over a credential: remove it from the
+  file named, never `--force` without the user.
 
 ## Long runs
 
