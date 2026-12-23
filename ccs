@@ -7821,8 +7821,10 @@ ram_machine() {
         return
     fi
     # The free percentage of memory_pressure, without its wait
+    # The awk of macOS reads and writes numbers as the locale does: with a decimal
+    # comma, 5.50 is 5
     { sysctl -n hw.memsize; sysctl -n kern.memorystatus_level; LC_ALL=C sysctl -n vm.swapusage; } 2>/dev/null \
-        | awk '
+        | LC_ALL=C awk '
             function bytes(s,  u) {
                 u = substr(s, length(s)); sub(/,/, ".", s)
                 return s * (u == "G" ? 1073741824 : u == "M" ? 1048576 : u == "K" ? 1024 : 1)

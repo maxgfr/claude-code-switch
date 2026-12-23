@@ -1952,6 +1952,7 @@ esac
 STUB
 chmod +x "$SS/sysctl"
 assert_contains "macOS: memory and swap, whatever the decimal sign" "Machine: 1.4 GB free of 16.0 GB (9%), swap 5.5 GB used of 6.0 GB" "$("$CCS" ram 2>&1)"
+assert_contains "and in a language with a decimal comma" "swap 5.5 GB used of 6.0 GB" "$(LC_ALL=fr_FR.UTF-8 "$CCS" ram 2>&1)"
 printf '#!/bin/sh\nexit 1\n' > "$SS/sysctl"
 out=$("$CCS" ram 2>&1)
 assert_contains "unknown is said" "free memory unknown" "$out"
