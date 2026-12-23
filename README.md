@@ -17,6 +17,7 @@ Inspired by [foreveryh/claude-code-switch](https://github.com/foreveryh/claude-c
 - **Config backup & sync**: push `~/.claude` to a gist or private repo, restore it on any machine
 - **Settings packs**: `ccs pack on privacy no-trace guard` — no telemetry, no Claude attribution in anything you publish, secrets and force pushes out of reach in `bypassPermissions`; `ccs pack off` puts back exactly what was there
 - **Light status line**: `ccs statusline on` — model, git, context and session tokens, without Node and under 10 MB a process; `off` puts back the one you had
+- **Memory of your sessions**: `ccs ram` — what every open Claude Code session and its child processes hold, and what the machine has left; it only looks
 - **Keep awake**: `ccs caffeine on` stops the machine sleeping mid-session, for exactly as long as claude runs
 - **Agent-friendly**: run from inside Claude Code, Codex or OpenCode, `ccs with <provider> -p …` fails fast on a 429, never waits hours for a usage reset and skips the launch sync — see [Using ccs from an agent](#using-ccs-from-an-agent-claude-code-codex-opencode)
 - **Tiny footprint**: pure POSIX sh — no python, no node; `jq`, `llm-models`, `git` and `gh` are all optional, and each feature degrades instead of breaking when one is missing
@@ -35,7 +36,7 @@ brew install maxgfr/tap/claude-code-switch
 ```
 
 That also installs [`llm-models`](https://github.com/maxgfr/llm-models) (context-window sizing) and
-`jq` (notifications, status line).
+`jq` (notifications, status line, `ccs ram`).
 
 ### Manual
 
@@ -147,6 +148,7 @@ COMMANDS
     pack status <pack>          Each setting of a pack, ok or not
     caffeine on|off|status      Keep the machine awake while claude runs
     relaunch on|off|status      Wait out the usage limit, then claude --continue
+    ram [--json]                What each open Claude Code session weighs, read-only
     sync <subcommand>           Back up ~/.claude to a gist or repo
     doctor                      Check the install: claude, tools, config, hooks
     reset                       Back to plain claude: forget what 'use' chose
@@ -354,7 +356,8 @@ opus_model=kimi-k2.5    # an explicit tier still wins over its auto pick
   (see [Relaunch when the usage limit resets](#relaunch-when-the-usage-limit-resets))
 
 Sections whose name starts with `_` are **reserved**: they hold settings, never providers, so they
-never show up in `ccs list`. Alongside `[_defaults]` there is `[_statusline]` (see [Status line](#status-line)) and `[_sync]`, normally written by
+never show up in `ccs list`. Alongside `[_defaults]` there is `[_statusline]` (see [Status line](#status-line)), `[_ram]` (see
+[Memory of the sessions](#memory-of-the-sessions)) and `[_sync]`, normally written by
 `ccs sync init`:
 
 ```ini
@@ -637,6 +640,39 @@ needs more on a very large repository). The first refresh of a 300 MB transcript
 > to the zero-interference principle. The previous value is recorded first and `off` restores it,
 > unless `statusLine` was changed since: then it is left alone. `ccs sync push` publishes the status
 > line you had before, never the ccs one, whose script exists on this machine only.
+
+## Memory of the sessions
+
+```sh
+ccs ram          # One line per open Claude Code session, largest first
+ccs ram --json   # The same in bytes and seconds, with the session ids
+```
+
+```
+      PID   SESSION  CHILDREN  AGE       FOLDER
+    41207    612 MB    1.4 GB  5h 12m    ~/code/shop
+    38114    388 MB     96 MB  1d 3h     ~/code/api
+    52960    251 MB         -  8m        ~/notes
+
+  3 sessions, 2.7 GB in all
+  Machine: 1.6 GB free of 16.0 GB (10%), swap 4.2 GB used of 6.0 GB
+  Free memory is low: 10%, below 15% ([_ram] warn_free)
+```
+
+- **It only reads.** `ccs ram` never stops a process and has no option for it. It does not show, nor
+  read, command lines: they can hold a token.
+- `SESSION` is the resident memory of the `claude` process, `CHILDREN` that of everything it
+  started: MCP servers, dev servers, builds. A `claude` started by another session, such as
+  `ccs with … -p`, has a line of its own and is not counted twice.
+- Resident memory counts a page shared by several processes in each of them, and macOS leaves out
+  what it compressed or swapped: a session that sat idle under pressure weighs more than its line.
+- The free memory is `MemAvailable` on Linux, and on macOS the share `memory_pressure` reports.
+- A session started with another `CLAUDE_CONFIG_DIR` has no file in `~/.claude`: it is listed with
+  `(no session file)`.
+- The last line appears below 15% of free memory. `ccs config set _ram warn_free 20` changes that, 0
+  turns it off.
+
+Requires [jq](https://jqlang.org), and `ps` as macOS and procps have it. macOS and Linux.
 
 ## Packs
 

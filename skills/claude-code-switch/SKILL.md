@@ -176,6 +176,13 @@ own (needs jq); `off` puts theirs back. `ccs statusline segments` lists what it
 can show; `ccs statusline segments add limits` (5-hour and 7-day limits),
 `remove <segment>` and `set 1 "model dir branch"` change it at once. Use it when a Node status line such as ccstatusline costs memory.
 
+## Memory
+
+`ccs ram` lists the open Claude Code sessions with their memory and that of
+their child processes, then what the machine has left (`--json` for a script).
+Run it before something heavy, or when the machine struggles. It stops nothing:
+never stop a session the user has open; name the largest ones instead.
+
 ## Long runs
 
 - `ccs caffeine on` — the machine stays awake exactly while claude runs.

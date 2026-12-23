@@ -1804,6 +1804,160 @@ assert_contains "and unsets it for the native login" "unset CCS_PROVIDER" "$("$C
 rm -rf "$SHIM_DIR"
 teardown
 
+# --- Open sessions ---------------------------------------------------------
+# ss_setup: a home where every process, folder and byte of memory comes from
+# stubs. ss_proc <pid> <ppid> <rss KB> <age> <name> adds a process, started at
+# $SS_START; ss_open <pid> <session id> <folder> [more keys] its session file.
+# The pids are above what Linux gives out: /proc knows none of them.
+SS_START="Tue Mar  3 09:15:00 2026"
+ss_setup() {
+    setup
+    SS="$TEST_CONFIG_DIR/stubs"
+    mkdir -p "$SS" "$TEST_CONFIG_DIR/.claude/sessions"
+    : > "$SS/table"; : > "$SS/folders"
+    cat > "$SS/ps" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "${0%/*}/ps-calls"
+cat "${0%/*}/table"
+STUB
+    printf '#!/bin/sh\ncat "%s/folders"\n' "$SS" > "$SS/lsof"
+    # Anything that could end a process is recorded, and does nothing
+    for c in kill pkill killall; do printf '#!/bin/sh\necho "%s $*" >> "%s/killed"\n' "$c" "$SS" > "$SS/$c"; done
+    chmod +x "$SS/ps" "$SS/lsof" "$SS/kill" "$SS/pkill" "$SS/killall"
+    SS_PATH="$PATH"
+    PATH="$SS:$PATH"
+    printf 'MemTotal: 16000000 kB\nMemFree: 100 kB\nMemAvailable: 8000000 kB\nSwapTotal: 4000000 kB\nSwapFree: 1000000 kB\n' > "$SS/meminfo"
+    export CCS_MEMINFO="$SS/meminfo"
+}
+ss_proc() { printf '%7s %7s %7s %s %11s %s\n' "$1" "$2" "$3" "$SS_START" "$4" "$5" >> "$SS/table"; }
+ss_open() {
+    local more="${4:-}"
+    [ -n "$more" ] || more='{}'
+    jq -nc --argjson pid "$1" --arg id "$2" --arg cwd "$3" --arg start "$SS_START" --argjson more "$more" \
+        '{pid: $pid, sessionId: $id, cwd: $cwd, procStart: $start, kind: "interactive", status: "idle"} + $more' \
+        > "$TEST_CONFIG_DIR/.claude/sessions/$1.json"
+}
+ss_end() {
+    PATH="$SS_PATH"
+    unset CCS_MEMINFO
+    teardown
+}
+
+printf '\033[1m[ram: sessions]\033[0m\n'
+ss_setup
+ss_proc 1 0 1000 "10-00:00:00" /sbin/launchd
+ss_proc 9000001 1 102400 "05:12:07" claude
+ss_proc 9000002 9000001 51200 "05:00:00" node
+ss_proc 9000003 9000002 51200 "04:00:00" "/opt/My Tools/esbuild"
+ss_proc 9000004 1 1258291 "1-03:00:00" /opt/homebrew/bin/claude
+ss_proc 9000005 9000003 204800 "08:09" claude
+ss_proc 9000006 1 999999 "01:00" Claude
+ss_open 9000001 id-one "$TEST_CONFIG_DIR/code/shop"
+ss_open 9000004 id-four "/srv/api"
+ss_open 9000005 id-five "/srv/nested one"
+printf '{"token":"stub-secret"}' > "$TEST_CONFIG_DIR/.claude/sessions/9000001.0a.key"
+printf 'not json' > "$TEST_CONFIG_DIR/.claude/sessions/9000009.json"
+touch "$TEST_CONFIG_DIR/mark"; sleep 1
+out=$("$CCS" ram 2>&1)
+assert_eq "largest first, children apart, a nested session on its own line" \
+"      PID   SESSION  CHILDREN  AGE       FOLDER
+  9000004    1.2 GB         -  1d 3h     /srv/api
+  9000001    100 MB    100 MB  5h 12m    ~/code/shop
+  9000005    200 MB         -  8m        /srv/nested one
+
+  3 sessions, 1.6 GB in all
+  Machine: 7.6 GB free of 15.3 GB (50%), swap 2.9 GB used of 3.8 GB" "$out"
+assert_not_contains "no token" "stub-secret" "$out"
+assert_not_contains "ps is not asked for command lines" "args" "$(cat "$SS/ps-calls")"
+assert_not_contains "under either name" "command" "$(cat "$SS/ps-calls")"
+json=$("$CCS" ram --json 2>/dev/null)
+assert_eq "json: bytes, seconds, ids" '[9000001,"id-one","idle",104857600,2,104857600,18727]' \
+    "$(printf '%s' "$json" | jq -c '.sessions[1] | [.pid, .session_id, .status, .rss_bytes, .children, .children_bytes, .age_seconds]')"
+assert_eq "json: the machine" '[50,15,false]' "$(printf '%s' "$json" | jq -c '[.machine.free_percent, .warn_free_percent, .low_memory]')"
+assert_eq "nothing was written" "" "$(find "$TEST_CONFIG_DIR" -newer "$TEST_CONFIG_DIR/mark" -type f ! -name ps-calls)"
+for c in kill --kill stop "--json kill"; do
+    # shellcheck disable=SC2086  # words, on purpose
+    assert_exit "there is no such thing as ram $c" "1" "$CCS" ram $c
+done
+assert_eq "nothing was ever signalled" "false" "$([ -e "$SS/killed" ] && echo true || echo false)"
+assert_eq "and no code of it could" "" "$(awk '/^# --- What the sessions weigh/, /^cmd_version/' "$CCS" | grep -wE 'p?kill|killall|trap' || true)"
+ss_end
+
+printf '\033[1m[ram: which processes are sessions]\033[0m\n'
+ss_setup
+ids() { "$CCS" ram --json 2>/dev/null | jq -c '[.sessions[].session_id]'; }
+ss_proc 1 0 1000 "10-00:00:00" /sbin/init
+assert_contains "none open" "No Claude Code session is running" "$("$CCS" ram 2>&1)"
+ss_open 9000001 id-dead /srv/a
+assert_eq "a file whose process is gone is not a session" "[]" "$(ids)"
+ss_proc 9000001 1 1000 "01:00" zsh
+ss_open 9000001 id-reused /srv/a '{"procStart":"Mon Mar  2 09:15:00 2026"}'
+assert_eq "nor is a pid that another program has now" "[]" "$(ids)"
+ss_open 9000001 id-node /srv/a
+assert_eq "an older install runs under another name: the start is what counts" '["id-node"]' "$(ids)"
+ss_open 9000001 id-elsewhere /srv/a '{"pidDomain":"linux:other-machine:pid:[1]"}'
+assert_eq "a file from a container says nothing about our pids" "[]" "$(ids)"
+ss_proc 9000002 1 2048 "02:00" claude
+ss_proc 9000003 9000002 1024 "02:00" claude
+printf 'p9000002\nfcwd\nn/srv/b dir\n' > "$SS/folders"
+assert_eq "a claude without a file is listed, the one below it is its child" '[null,"/srv/b dir",1]' \
+    "$("$CCS" ram --json 2>/dev/null | jq -c '.sessions[] | [.session_id, .folder, .children]')"
+assert_contains "and the line says so" "/srv/b dir  (no session file)" "$("$CCS" ram 2>&1)"
+rm "$SS/lsof"
+printf '#!/bin/sh\nexit 1\n' > "$SS/lsof"; chmod +x "$SS/lsof"
+assert_contains "without its folder when nothing tells it" "?  (no session file)" "$("$CCS" ram 2>&1)"
+ss_proc 9000007 1 10 "00:10" claude
+ss_open 9000007 id-esc "$(printf '/srv/\033[31mred')"
+assert_not_contains "a folder cannot drive the terminal" "$(printf '\033[31m')" "$("$CCS" ram 2>&1)"
+if [ -r /proc/self/stat ]; then
+    ticks=$(sed 's/.*) //' "/proc/$$/stat" | cut -d ' ' -f 20)
+    ss_proc "$$" 1 10 "00:10" claude
+    ss_open "$$" id-ticks /srv/t "{\"procStart\":\"$ticks\"}"
+    assert_contains "Linux: the start is in clock ticks" "id-ticks" "$(ids)"
+    ss_open "$$" id-ticks /srv/t "{\"procStart\":\"1$ticks\"}"
+    assert_not_contains "Linux: other ticks, other process" "id-ticks" "$(ids)"
+fi
+: > "$SS/table"
+out=$("$CCS" ram 2>&1) || true
+assert_contains "a ps that answers nothing is an error, not an empty list" "cannot list the processes" "$out"
+ss_end
+
+printf '\033[1m[ram: memory of the machine]\033[0m\n'
+ss_setup
+ss_proc 1 0 1000 "10-00:00:00" /sbin/init
+assert_not_contains "enough memory: no warning" "low" "$("$CCS" ram 2>&1)"
+"$CCS" config set _ram warn_free 60 >/dev/null 2>&1
+assert_contains "below the threshold of the config" "Free memory is low: 50%, below 60%" "$("$CCS" ram 2>&1)"
+assert_eq "in the json too" "true" "$("$CCS" ram --json 2>/dev/null | jq .low_memory)"
+"$CCS" config set _ram warn_free 0 >/dev/null 2>&1
+printf 'MemTotal: 16000000 kB\nMemAvailable: 10 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n' > "$SS/meminfo"
+out=$("$CCS" ram 2>&1)
+assert_not_contains "0 turns it off" "low" "$out"
+assert_contains "no swap" "(0%), no swap" "$out"
+for v in 101 -1 many 99999999999999999999; do
+    set_key _ram warn_free "$v"
+    assert_exit "warn_free=$v is refused" "1" "$CCS" ram
+done
+grep -v '^warn_free=' "$TEST_CONFIG_DIR/.claude-provider/config" > "$SS/config"; cat "$SS/config" > "$TEST_CONFIG_DIR/.claude-provider/config"
+assert_contains "15 when the config does not say" "below 15%" "$("$CCS" ram 2>&1)"
+# macOS, on any runner: the values as its sysctl prints them
+export CCS_MEMINFO=/nonexistent
+cat > "$SS/sysctl" <<'STUB'
+#!/bin/sh
+case "$2" in
+    hw.memsize) echo 17179869184 ;;
+    kern.memorystatus_level) echo 9 ;;
+    vm.swapusage) echo "total = 6144,00M  used = 5,50G  free = 512,00M  (encrypted)" ;;
+esac
+STUB
+chmod +x "$SS/sysctl"
+assert_contains "macOS: memory and swap, whatever the decimal sign" "Machine: 1.4 GB free of 16.0 GB (9%), swap 5.5 GB used of 6.0 GB" "$("$CCS" ram 2>&1)"
+printf '#!/bin/sh\nexit 1\n' > "$SS/sysctl"
+out=$("$CCS" ram 2>&1)
+assert_contains "unknown is said" "free memory unknown" "$out"
+assert_not_contains "and is not low" "low" "$out"
+ss_end
+
 # -- Context window: pinned via config --
 printf '\033[1m[context window: config pin]\033[0m\n'
 setup
@@ -5786,7 +5940,7 @@ assert_eq "description present and within the 1024-char limit" "true" \
     "$([ -n "$desc" ] && [ "${#desc}" -le 1024 ] && echo true || echo false)"
 # The commands an agent changes things with, and every pack ccs ships — read
 # from ccs itself, so a new pack the skill does not mention fails here
-for c in use with config pack sync notify statusline caffeine relaunch doctor status reset purge \
+for c in use with config pack sync notify statusline caffeine relaunch ram doctor status reset purge \
          $(sed -n 's/^PACK_NAMES="\(.*\)"$/\1/p' "$CCS"); do
     assert_eq "the skill covers '$c'" "true" "$(grep -qw -- "$c" "$SKILL" && echo true || echo false)"
 done

@@ -46,7 +46,7 @@ thing. It now checks validity first and says what the user has to clean up by ha
 - **Sync state**: `~/.claude-provider/sync/` (git working copy), `sync-backup/<timestamp>/`
   (pre-restore snapshots), `sync-state` (last sync epoch + commit). All survive `reset`, all
   removed by `purge`
-- **No language runtimes**: no python, no node. Four CLI dependencies, none fatal: `jq` (notify, statusline,
+- **No language runtimes**: no python, no node. Four CLI dependencies, none fatal: `jq` (notify, statusline, ram,
   and settings.json handling in sync), `llm-models` (context windows), `git` (sync), `gh` (only
   `sync init --gist-new` / `--repo-new`). All degrade gracefully at runtime so a manual `curl`
   install still works
@@ -137,7 +137,7 @@ thing. It now checks validity first and says what the user has to clean up by ha
   `\n` was written as a real newline and split the `key=value` line in two, leaving a malformed
   config and a credential truncated at the first backslash. `write_defaults` follows the same rule.
   Section and key stay `-v` — they are regex operands, already restricted by `valid_ident`
-- **Sections starting with `_` are reserved** (`[_defaults]`, `[_sync]`, `[_statusline]`): parsed into `cfg_*` like
+- **Sections starting with `_` are reserved** (`[_defaults]`, `[_sync]`, `[_statusline]`, `[_ram]`): parsed into `cfg_*` like
   any other but never added to `$PROVIDERS`, so they stay out of `ccs list` and `ccs use`. Adding a
   new settings section means picking a `_` name, nothing else
 - All writes to `~/.claude/settings.json` go through `settings_prepare` / `settings_attach_hook` /
@@ -182,7 +182,7 @@ skills/claude-code-switch/SKILL.md
 
 ## Commands
 
-`ccs use|list|status|config|launch|with|env|models|notify|statusline|pack|caffeine|relaunch|sync|doctor|reset|purge|help|version|completion`
+`ccs use|list|status|config|launch|with|env|models|notify|statusline|pack|caffeine|relaunch|ram|sync|doctor|reset|purge|help|version|completion`
 
 Four short aliases are dispatched too — `ls`, `st`, `cfg`, `run` — and they are part of
 `$CCS_COMMANDS`, both completion heredocs and `cmd_help()`. They existed undocumented in all
@@ -735,6 +735,21 @@ config.
 - Adding a segment: `$STATUSLINE_SEGMENTS`, `statusline_about`, a branch of `segment` in the jq program, the table of
   the README, `cmd_help()`. No single quote inside the jq and awk programs, comments included
 - `test.sh`: `sl` renders an input, and `sl_end` fails a section if anything reached stderr
+
+## Memory of the sessions (`ccs ram`)
+
+- **Read-only, for good**: no signal, no option to send one, nothing written. **Command lines are
+  never asked from `ps`** (`comm`, not `args`), nor printed: they can hold a token. The `.key` files
+  beside the session files hold one too, and are never opened
+- `sessions_snapshot` prints the machine as tagged lines (one `ps`, the session files, on Linux the
+  start ticks and folders of `/proc`, else one `lsof`), `$SESSIONS_JQ` turns them into `procs`,
+  `folders` and `open`. **A session is open when the pid of its file is alive and started when the
+  file says** (`procStart`: `ps -o lstart` in UTC on macOS, field 22 of `/proc/<pid>/stat` on Linux):
+  a killed session leaves its file, and pids are reused. `pidDomain` from another machine or
+  container makes it `null`, neither open nor dead
+- A process named `claude` without a file is listed too, unless a `claude` is above it. Children are
+  summed up to the nearest listed process, so a nested session is counted once
+- `CCS_MEMINFO` stands in for `/proc/meminfo` in the suite, `ps` and `sysctl` are stubs
 
 ## Packs (`ccs pack`)
 

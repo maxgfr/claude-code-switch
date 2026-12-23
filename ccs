@@ -427,6 +427,9 @@ line1=model effort style dir branch changes ahead
 line2=context tokens in out cached speed
 padding=0
 
+[_ram]
+warn_free=15
+
 [claude]
 native=true
 
@@ -2307,6 +2310,7 @@ ${C_BOLD}COMMANDS${C_RESET}
     pack status <pack>          Each setting of a pack, ok or not
     caffeine on|off|status      Keep the machine awake while claude runs
     relaunch on|off|status      Wait out the usage limit, then claude --continue
+    ram [--json]                What each open Claude Code session weighs, read-only
     sync <subcommand>           Back up ~/.claude to a gist or repo (see below)
     doctor                      Check the install: claude, tools, config, hooks
     reset                       Back to plain claude: forget what 'use' chose
@@ -2480,6 +2484,13 @@ ${C_BOLD}STATUS LINE${C_RESET}
     fast. A segment without data is left out, and so is what does not fit.
     in, out, cached and speed are of the whole session, main conversation
     only; speed is output tokens per second of waiting for the answers.
+
+${C_BOLD}MEMORY OF THE SESSIONS${C_RESET}
+    'ccs ram' lists the open Claude Code sessions, largest first: resident
+    memory of the session, of the processes it started, age and folder, then
+    the free memory and swap of the machine. It only reads: nothing is ever
+    stopped. Below 15% of free memory it says so: warn_free= in [_ram] changes
+    that, 0 turns it off. Needs jq.
 
 ${C_BOLD}PACKS${C_RESET}
     A pack is a named set of documented settings that ccs writes into
@@ -7709,6 +7720,195 @@ cmd_sync() {
     esac
 }
 
+# --- What the sessions weigh: ccs ram ---
+# Read-only, whatever it finds: no signal, and no option to send one. An open
+# session has a file, ~/.claude/sessions/<pid>.json, with its id, its folder and
+# the start of its process. It goes away with the session, or stays behind when
+# that one is killed, until the next claude to start clears it. Not a documented
+# format: a field can be missing.
+CCS_MEMINFO="${CCS_MEMINFO:-/proc/meminfo}"   # overridable for the test suite only
+
+# The process numbers a session file can speak of, in Claude Code's words: one
+# written in a container or on another machine says nothing about ours.
+sessions_domain() {
+    if [ -e /proc/self/ns/pid ]; then
+        printf 'linux:%s:%s' "$(cat /etc/machine-id 2>/dev/null || true)" "$(readlink /proc/self/ns/pid || true)"
+    elif [ "$(uname -s)" = "Darwin" ]; then
+        printf 'darwin'
+    fi
+}
+
+# The machine as lines for sessions_jq: D <domain>, one {…} per session file,
+# T <pid> <start ticks>, C <pid> <folder> and P <pid> <ppid> <rss> <start>
+# <age> <name>. Names only: a command line can hold a token.
+sessions_snapshot() {
+    local f pid stat table unnamed=""
+    table=$(LC_ALL=C TZ=UTC0 ps -axo pid=,ppid=,rss=,lstart=,etime=,comm= 2>/dev/null) || table=""
+    [ -n "$table" ] || die "cannot list the processes: ccs needs the ps of macOS or procps"
+    printf 'D %s\n' "$(sessions_domain)"
+    for f in "$CLAUDE_DIR"/sessions/*.json; do
+        [ -f "$f" ] || continue
+        cat "$f" 2>/dev/null || continue
+        printf '\n'
+        pid=${f##*/}
+        pid=${pid%.json}
+        if is_uint "$pid" && stat=$(cat "/proc/$pid/stat" 2>/dev/null) && [ -n "$stat" ]; then
+            printf 'T %s %s\n' "$pid" "$(printf '%s' "${stat##*) }" | cut -d ' ' -f 20)"
+        fi
+    done
+    for pid in $(printf '%s\n' "$table" | awk '{ sub(/.*\//, "", $NF) } NF >= 10 && $NF == "claude" { print $1 }'); do
+        if [ -f "${CLAUDE_DIR}/sessions/${pid}.json" ]; then continue; fi
+        if f=$(readlink "/proc/$pid/cwd" 2>/dev/null); then
+            printf 'C %s %s\n' "$pid" "$f"
+        else
+            unnamed="${unnamed:+$unnamed,}$pid"
+        fi
+    done
+    if [ -n "$unnamed" ] && command -v lsof >/dev/null 2>&1; then
+        lsof -a -d cwd -p "$unnamed" -Fpn 2>/dev/null \
+            | awk '/^p/ { pid = substr($0, 2) } /^n/ { print "C " pid " " substr($0, 2) }' || true
+    fi
+    printf '%s\n' "$table" | sed 's/^ */P /'
+}
+
+# What it holds: {procs, folders, open}. open is the session files with
+# alive = true, false, or null when it cannot be told.
+# shellcheck disable=SC2016  # a jq program, not shell
+SESSIONS_JQ='
+def words: [splits(" +")];
+def seconds: (split("-") | if length == 2 then (.[0] | tonumber) * 86400 else 0 end) as $days
+    | (split("-") | last | split(":") | map(tonumber) | reduce .[] as $n (0; . * 60 + $n)) + $days;
+def machine: reduce inputs as $l ({procs: {}, folders: {}, ticks: {}, open: []};
+        if $l[0:2] == "P " then ($l[2:] | words) as $w
+            | if ($w | length) < 10 then . else .procs[$w[0]] = {pid: ($w[0] | tonumber), ppid: $w[1],
+                rss: ($w[2] | tonumber? // 0), start: ($w[3:8] | join(" ")), age: ($w[8] | seconds? // 0),
+                name: ($w[9:] | join(" ") | split("/") | last)} end
+        elif $l[0:2] == "D " then .domain = $l[2:]
+        elif $l[0:2] == "T " then ($l | words) as $w | .ticks[$w[1]] = $w[2]
+        elif $l[0:2] == "C " then ($l[2:] | index(" ")) as $i | .folders[$l[2:2 + $i]] = $l[3 + $i:]
+        else .open += [$l | fromjson? | select(type == "object" and (.pid | type) == "number")] end)
+    | . as $m | .open |= map(. as $o | $m.procs[$o.pid | tostring] as $p | $m.ticks[$o.pid | tostring] as $t
+        | ($o.procStart // "" | tostring) as $start
+        | .alive = (if ($o.pidDomain // $m.domain) != $m.domain then null
+            elif $p == null then false
+            elif $start == "" then (if $p.name == "claude" then true else null end)
+            elif ($start | test("^[0-9]+$")) then (if $t == null then null else $t == $start end)
+            else ($start | words | join(" ")) == $p.start end));
+'
+
+# Total and free memory, swap total and used, in bytes: null when unknown
+ram_machine() {
+    if [ -r "$CCS_MEMINFO" ]; then
+        awk '{ v[$1] = $2 * 1024 }
+            END {
+                if (!("MemAvailable:" in v)) v["MemAvailable:"] = v["MemFree:"] + v["Cached:"]
+                printf "{\"total_bytes\":%.0f,\"free_bytes\":%.0f,\"swap_total_bytes\":%.0f,\"swap_used_bytes\":%.0f}\n",
+                    v["MemTotal:"], v["MemAvailable:"], v["SwapTotal:"], v["SwapTotal:"] - v["SwapFree:"]
+            }' "$CCS_MEMINFO"
+        return
+    fi
+    # The free percentage of memory_pressure, without its wait
+    { sysctl -n hw.memsize; sysctl -n kern.memorystatus_level; LC_ALL=C sysctl -n vm.swapusage; } 2>/dev/null \
+        | awk '
+            function bytes(s,  u) {
+                u = substr(s, length(s)); sub(/,/, ".", s)
+                return s * (u == "G" ? 1073741824 : u == "M" ? 1048576 : u == "K" ? 1024 : 1)
+            }
+            NR == 1 { total = $1 }
+            NR == 2 { level = $1 }
+            NR == 3 { swap = $3; used = $6 }
+            END {
+                if (NR != 3) { print "{}"; exit }
+                printf "{\"total_bytes\":%.0f,\"free_bytes\":%.0f,\"swap_total_bytes\":%.0f,\"swap_used_bytes\":%.0f}\n",
+                    total, total * level / 100, bytes(swap), bytes(used)
+            }'
+}
+
+# The threshold of the low memory line, in percent: 0 turns it off
+ram_threshold() {
+    local v
+    parse_config || true
+    v=$(get_cfg _ram warn_free)
+    [ -n "$v" ] || v=15
+    if ! is_uint "$v" || [ "${#v}" -gt 3 ] || [ "$v" -gt 100 ]; then
+        die "[_ram] warn_free must be a percentage from 0 to 100, got '$v'"
+    fi
+    printf '%s' "$v"
+}
+
+# `ccs ram [--json]`: reads and prints, nothing else. It must stay that way.
+cmd_ram() {
+    local json="" warn_free machine data
+    case "${1:-}" in
+        "")     ;;
+        --json) json=1 ;;
+        *)      die "Usage: ccs ram [--json]" ;;
+    esac
+    [ $# -le 1 ] || die "Usage: ccs ram [--json]"
+    require_jq
+    warn_free=$(ram_threshold)
+    machine=$(ram_machine) || machine=""
+    [ -n "$machine" ] || machine="{}"
+    data=$(sessions_snapshot | jq -Rn --argjson machine "$machine" --arg warn "$warn_free" "$SESSIONS_JQ"'
+        machine as $m
+        | ($m.open | map(select(.alive == true) | {key: (.pid | tostring), value: .}) | from_entries) as $open
+        # The nearest one above, itself left out
+        | def above(is): .ppid as $first | [$first, 0]
+            | until(.[0] as $p | .[1] > 64 or $m.procs[$p] == null or ($m.procs[$p] | is); [$m.procs[.[0]].ppid, .[1] + 1])
+            | if .[1] > 64 or $m.procs[.[0]] == null then null else .[0] end;
+        def key: .pid | tostring;
+        def known: $open[key] != null;
+        # A claude below another one is a child, unless it is a session too
+        ($m.procs | map_values(select(known or (.name == "claude" and above(.name == "claude" or known) == null)))) as $top
+        | (reduce ($m.procs[] | select($top[key] == null)) as $p ({};
+            ($p | above($top[key] != null)) as $owner
+            | if $owner == null then . else .[$owner].rss += $p.rss | .[$owner].count += 1 end)) as $below
+        | [$top[] | key as $k | $open[$k] as $o | {
+            pid, session_id: $o.sessionId, kind: $o.kind, status: $o.status,
+            folder: ($o.cwd // $m.folders[$k]), age_seconds: .age, rss_bytes: (.rss * 1024),
+            children: ($below[$k].count // 0), children_bytes: (($below[$k].rss // 0) * 1024)}]
+        | sort_by(-(.rss_bytes + .children_bytes), .pid)
+        | {sessions: ., total_bytes: (map(.rss_bytes + .children_bytes) | add // 0),
+           machine: ({total_bytes: null, free_bytes: null, swap_total_bytes: null, swap_used_bytes: null} + $machine)}
+        | .machine.free_percent = (if (.machine.total_bytes // 0) > 0
+            then .machine.free_bytes * 100 / .machine.total_bytes | round else null end)
+        | .warn_free_percent = ($warn | tonumber)
+        | .low_memory = (.machine.free_percent != null and .machine.free_percent < .warn_free_percent)') \
+        || die "could not read the list of processes"
+    if [ -n "$json" ]; then
+        printf '%s\n' "$data"
+        return
+    fi
+    ram_table "$data"
+}
+
+ram_table() {
+    printf '%s\n' "$1" | jq -r --arg home "$HOME" --arg bold "$C_BOLD" --arg dim "$C_DIM" --arg warn "$C_YELLOW" --arg reset "$C_RESET" '
+        def pad($n): " " * ([$n - length, 0] | max) + .;
+        def left($n): . + " " * ([$n - length, 0] | max);
+        def size: if . == null then "?"
+            elif . >= 1073741824 then (. / 107374182.4 | round) as $n | "\($n / 10 | floor).\($n % 10) GB"
+            else "\(. / 1048576 | round) MB" end;
+        def age: if . >= 86400 then "\(. / 86400 | floor)d \(. % 86400 / 3600 | floor)h"
+            elif . >= 3600 then "\(. / 3600 | floor)h \(. % 3600 / 60 | floor)m" else "\(. / 60 | floor)m" end;
+        def tilde: if . == $home or startswith($home + "/") then "~" + .[($home | length):] else . end;
+        def plain: gsub("[[:cntrl:]]"; "?");
+        (if .sessions == [] then "  No Claude Code session is running" else
+            "  " + $bold + ("PID" | pad(7)) + ("SESSION" | pad(10)) + ("CHILDREN" | pad(10)) + "  " + ("AGE" | left(8)) + "  FOLDER" + $reset,
+            (.sessions[] | "  " + (.pid | tostring | pad(7)) + (.rss_bytes | size | pad(10))
+                + (if .children == 0 then "-" else .children_bytes | size end | pad(10)) + "  " + (.age_seconds | age | left(8)) + "  "
+                + (.folder // "?" | tilde | plain)
+                + (if .session_id == null then "  " + $dim + "(no session file)" + $reset else "" end)),
+            "",
+            "  \(.sessions | length) session\(if (.sessions | length) > 1 then "s" else "" end), \(.total_bytes | size) in all"
+        end),
+        (.machine | "  Machine: " + (if .free_percent == null then "free memory unknown"
+            else "\(.free_bytes | size) free of \(.total_bytes | size) (\(.free_percent)%)" end)
+            + (if .swap_total_bytes == null then "" elif .swap_total_bytes == 0 then ", no swap"
+                else ", swap \(.swap_used_bytes | size) used of \(.swap_total_bytes | size)" end)),
+        (if .low_memory then "  " + $warn + "Free memory is low: \(.machine.free_percent)%, below \(.warn_free_percent)% ([_ram] warn_free)" + $reset else empty end)'
+}
+
 cmd_version() {
     printf 'ccs %s\n' "$VERSION"
 }
@@ -7722,7 +7922,7 @@ cmd_version() {
 # command word, so `ccs --caffeine with <TAB>` works.
 # Every word main() dispatches on, aliases included — a test derives this list
 # from main()'s own case labels and fails when the two drift apart.
-CCS_COMMANDS="use list ls status st config cfg launch run with env models notify statusline pack caffeine relaunch sync doctor reset purge help version completion"
+CCS_COMMANDS="use list ls status st config cfg launch run with env models notify statusline pack caffeine relaunch ram sync doctor reset purge help version completion"
 CCS_LAUNCH_FLAGS="--caffeine --caffeine=display --no-caffeine --relaunch --no-relaunch"
 CCS_SECTION_SED='s/^[[:space:]]*\[\([A-Za-z0-9][A-Za-z0-9_]*\)\].*$/\1/p'
 
@@ -7754,7 +7954,7 @@ _ccs() {
         config)
             case \$((COMP_CWORD - i)) in
                 1) COMPREPLY=(\$(compgen -W "get set" -- "\$cur")) ;;
-                2) COMPREPLY=(\$(compgen -W "_defaults _sync _statusline \$providers" -- "\$cur")) ;;
+                2) COMPREPLY=(\$(compgen -W "_defaults _sync _statusline _ram \$providers" -- "\$cur")) ;;
             esac ;;
         models)
             case \$((COMP_CWORD - i)) in
@@ -7778,6 +7978,7 @@ _ccs() {
                 caffeine) COMPREPLY=(\$(compgen -W "on off status" -- "\$cur")) ;;
                 on)       COMPREPLY=(\$(compgen -W "system display" -- "\$cur")) ;;
             esac ;;
+        ram)        COMPREPLY=(\$(compgen -W "--json" -- "\$cur")) ;;
         relaunch)   COMPREPLY=(\$(compgen -W "on off status" -- "\$cur")) ;;
         sync)
             case "\$prev" in
@@ -7816,6 +8017,7 @@ _ccs() {
         'pack:Reversible settings packs: privacy, no-trace, guard, quiet, autonomous, bypass'
         'caffeine:Keep the machine awake while claude runs'
         'relaunch:Wait out the usage limit, then claude --continue'
+        'ram:What each open session weighs'
         'sync:Back up ~/.claude to a gist or repo'
         'doctor:Check the install'
         'reset:Clear the active provider'
@@ -7847,7 +8049,7 @@ _ccs() {
         config)
             case \$(( CURRENT - i )) in
                 1) _values 'action' get set ;;
-                2) _describe 'section' providers && _values 'section' _defaults _sync _statusline ;;
+                2) _describe 'section' providers && _values 'section' _defaults _sync _statusline _ram ;;
             esac ;;
         models)
             case \$(( CURRENT - i )) in
@@ -7871,6 +8073,7 @@ _ccs() {
                 caffeine) _values 'action' on off status ;;
                 on)       _values 'mode' system display ;;
             esac ;;
+        ram)        _values 'flag' --json ;;
         relaunch)   _values 'action' on off status ;;
         sync)
             case "\${words[CURRENT-1]}" in
@@ -7996,6 +8199,9 @@ main() {
             ;;
         version|-v|--version)
             cmd_version
+            ;;
+        ram)
+            cmd_ram "$@"
             ;;
         completion)
             cmd_completion "$@"
