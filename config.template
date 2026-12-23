@@ -60,6 +60,13 @@ auto_launch=false
 auto_hooks=false
 prune=true
 
+# The status line of `ccs statusline on`: the segments of each line, in order.
+# Run `ccs statusline on` again after a change. All of them: ccs statusline status
+[_statusline]
+line1=model effort style dir branch changes ahead
+line2=context tokens in out cached speed
+padding=0
+
 # Native login — exactly what `claude` does on its own: no base_url, no key, no
 # model override, nothing exported. ccs only wraps it (keep awake, config sync),
 # so it runs on whatever account claude is already logged into. Any section with

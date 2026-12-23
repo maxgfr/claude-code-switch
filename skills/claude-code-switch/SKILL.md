@@ -10,8 +10,8 @@ metadata:
 
 `ccs` is a POSIX sh sidecar. `claude` keeps working on its own; switching a
 provider only injects env vars into the claude that `ccs` starts. Its state is
-`~/.claude-provider/`. Only `ccs notify`, `ccs pack` and `ccs sync` write to
-`~/.claude`, each with a backup first and an exact way back.
+`~/.claude-provider/`. Only `ccs notify`, `ccs statusline`, `ccs pack` and
+`ccs sync` write to `~/.claude`, each with a backup first and an exact way back.
 
 `ccs help` is the full, version-exact reference — read it rather than guessing
 a flag. Not installed? `brew install maxgfr/tap/claude-code-switch`.
@@ -169,6 +169,13 @@ The default scope excludes transcripts and history. Review the dry run and inclu
   (local one kept in the snapshot). Refused over a credential: remove it from the
   file named, never `--force` without the user.
 
+## Status line
+
+`ccs statusline on` replaces the user's `statusLine` with a light one of ccs's
+own (needs jq); `off` puts theirs back. Segments: `ccs statusline status` lists
+them, `ccs config set _statusline line1 "model dir branch"` chooses, and `on`
+again applies. Use it when a Node status line such as ccstatusline costs memory.
+
 ## Long runs
 
 - `ccs caffeine on` — the machine stays awake exactly while claude runs.
@@ -182,7 +189,8 @@ The default scope excludes transcripts and history. Review the dry run and inclu
 ## Undo
 
 - `ccs reset` goes back to plain `claude`; keys stay in the config.
-- `ccs pack off all`, `ccs notify off`, `ccs sync hooks off`, `ccs sync off`.
+- `ccs pack off all`, `ccs notify off`, `ccs statusline off`,
+  `ccs sync hooks off`, `ccs sync off`.
 - `ccs purge` deletes `~/.claude-provider/` — keys, sync state, snapshots. Never
   without the user asking. It keeps pack settings in `settings.json`; run
   `ccs pack off all` first to revert those.

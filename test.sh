@@ -731,6 +731,8 @@ assert_not_contains "reserved sections are not providers" "_sync" "$(comp 2 ccs 
 assert_contains "providers complete after with" "zai" "$(comp 2 ccs with z)"
 assert_contains "config completes get/set" "set" "$(comp 2 ccs config s)"
 assert_contains "config set completes sections, reserved ones included" "_defaults" "$(comp 3 ccs config set _)"
+assert_contains "[_statusline] too" "_statusline" "$(comp 3 ccs config set _)"
+assert_contains "statusline completes its subcommands" "status" "$(comp 2 ccs statusline s)"
 assert_contains "sync completes its subcommands" "push" "$(comp 2 ccs sync pu)"
 assert_contains "models completes refresh" "refresh" "$(comp 2 ccs models r)"
 assert_contains "models refresh completes providers" "mine_x" "$(comp 3 ccs models refresh mi)"
@@ -1413,6 +1415,351 @@ assert_not_contains "purge removes hook references" "claude-provider" "$(cat "$S
 assert_exit "settings still valid JSON after purge" "0" jq empty "$SETTINGS"
 teardown
 rm -rf "$NOTIFY_SHIM"
+
+# --- Status line -----------------------------------------------------------
+# sl_setup [line1] [line2]: a home with the status line on, and what it needs.
+# sl <json...> renders: every argument is merged into a minimal input. What the
+# script writes on stderr lands in $SL_ERR, which sl_end checks.
+sl_setup() {
+    setup
+    SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+    SL="$TEST_CONFIG_DIR/.claude-provider/hooks/statusline.sh"
+    SL_DIR="$TEST_CONFIG_DIR/.claude-provider/statusline"
+    SL_ERR="$TEST_CONFIG_DIR/stderr"
+    T="$TEST_CONFIG_DIR/transcript.jsonl"
+    unset COLUMNS CCS_PROVIDER
+    export NO_COLOR=1
+    if [ $# -gt 0 ]; then
+        set_key _statusline line1 "$1"
+        set_key _statusline line2 "${2:-}"
+    fi
+    "$CCS" statusline on >/dev/null 2>&1
+}
+sl() {
+    printf '%s\n' '{"session_id":"s1"}' "$(jq -nc --arg t "$T" --arg d "$TEST_CONFIG_DIR" '{transcript_path: $t, cwd: $d}')" "$@" \
+        | jq -sc 'add' | sl_raw
+}
+sl_raw() { "$SL" 2>>"$SL_ERR" || printf 'EXIT %s\n' "$?"; }
+sl_end() {
+    assert_eq "nothing on stderr" "" "$(cat "$SL_ERR" 2>/dev/null)"
+    unset NO_COLOR
+    teardown
+}
+# Transcript lines: sl_user <seconds>, sl_said <id> <seconds> <in> <out> <read> <written> [more keys]
+sl_user() { printf '{"isSidechain":false,"type":"user","message":{"role":"user","content":"go"},"timestamp":"2026-01-01T00:%02d:%02d.000Z"}\n' "$(($1 / 60))" "$(($1 % 60))"; }
+sl_said() {
+    printf '{"isSidechain":false,"message":{"model":"m","id":"%s","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":%s,"cache_creation_input_tokens":%s,"cache_read_input_tokens":%s,"output_tokens":%s,"iterations":[{"input_tokens":7,"output_tokens":7}]}},"type":"assistant","timestamp":"2026-01-01T00:%02d:%02d.000Z"%s}\n' \
+        "$1" "$3" "$6" "$5" "$4" "$(($2 / 60))" "$(($2 % 60))" "${7:-}"
+}
+
+printf '\033[1m[statusline: on/off round trip]\033[0m\n'
+setup
+SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+SL="$TEST_CONFIG_DIR/.claude-provider/hooks/statusline.sh"
+mkdir -p "$TEST_CONFIG_DIR/.claude"
+printf '{"model":"opus","statusLine":{"type":"command","command":"npx ccstatusline","padding":1,"refreshInterval":5},"env":{"A":"1"}}\n' > "$SETTINGS"
+cp "$SETTINGS" "$TEST_CONFIG_DIR/before.json"
+assert_contains "status: off, and what runs instead" "npx ccstatusline" "$("$CCS" statusline 2>&1)"
+"$CCS" statusline on >/dev/null 2>&1
+assert_eq "on: statusLine runs our script, and nothing else is set" '{"type":"command","command":"'"$SL"'"}' "$(jq -c .statusLine "$SETTINGS")"
+assert_eq "on: the rest of settings.json is untouched" "$(jq -S 'del(.statusLine)' "$TEST_CONFIG_DIR/before.json")" "$(jq -S 'del(.statusLine)' "$SETTINGS")"
+assert_exit "on: the script is valid sh" "0" sh -n "$SL"
+assert_contains "status: on" "on" "$("$CCS" statusline status 2>&1 | head -n 1)"
+"$CCS" statusline on >/dev/null 2>&1
+"$CCS" statusline off >/dev/null 2>&1
+assert_eq "off after on twice: settings.json as before" "$(jq -S . "$TEST_CONFIG_DIR/before.json")" "$(jq -S . "$SETTINGS")"
+assert_eq "off: no script, no state" "" "$(find "$TEST_CONFIG_DIR/.claude-provider" -name '*statusline*')"
+"$CCS" statusline on >/dev/null 2>&1
+jq '.statusLine = {type:"command",command:"mine.sh"}' "$SETTINGS" > "$SETTINGS.new" && mv "$SETTINGS.new" "$SETTINGS"
+"$CCS" statusline off >/dev/null 2>&1
+assert_eq "off: one that somebody set since stays" "mine.sh" "$(jq -r .statusLine.command "$SETTINGS")"
+printf '{"model":"opus"}\n' > "$SETTINGS"
+"$CCS" statusline on >/dev/null 2>&1
+"$CCS" statusline off >/dev/null 2>&1
+assert_eq "none before: none after" '{"model":"opus"}' "$(jq -c . "$SETTINGS")"
+"$CCS" config set _statusline padding 2 >/dev/null 2>&1
+"$CCS" statusline on >/dev/null 2>&1
+assert_eq "padding goes to statusLine" "2" "$(jq -r .statusLine.padding "$SETTINGS")"
+"$CCS" config set _statusline line2 "context bogus" >/dev/null 2>&1
+out=$("$CCS" statusline on 2>&1) && rc=0 || rc=$?
+assert_eq "an unknown segment is refused" "1" "$rc"
+assert_contains "by its name" "bogus" "$out"
+"$CCS" config set _statusline line2 "" >/dev/null 2>&1
+"$CCS" config set _statusline line1 "" >/dev/null 2>&1
+assert_exit "a layout without a segment is refused" "1" "$CCS" statusline on
+printf 'not json statusline' > "$SETTINGS"
+assert_exit "on refuses a broken settings.json" "1" "$CCS" statusline on
+assert_eq "and leaves it alone" "not json statusline" "$(cat "$SETTINGS")"
+assert_exit "an unknown subcommand is refused" "1" "$CCS" statusline maybe
+assert_not_contains "[_statusline] is not a provider" "statusline" "$("$CCS" list 2>&1)"
+teardown
+setup
+out=$("$CCS" statusline test 2>&1)
+assert_contains "test renders a sample while off" "Sample model" "$out"
+assert_contains "with its session figures" "Out: 940" "$(NO_COLOR=1 "$CCS" statusline test)"
+assert_eq "and leaves nothing behind" "" "$(find "$TEST_CONFIG_DIR" -name '*statusline*')"
+# A config from before the feature has no section: the default layout
+sed '/^\[_statusline\]/,/^padding=/d' "$TEST_CONFIG_DIR/.claude-provider/config" > "$TEST_CONFIG_DIR/old"
+cp "$TEST_CONFIG_DIR/old" "$TEST_CONFIG_DIR/.claude-provider/config"
+assert_eq "an older config gives the default layout" "$out" "$("$CCS" statusline test 2>&1)"
+teardown
+
+printf '\033[1m[statusline: segments]\033[0m\n'
+sl_setup
+FULL='{"model":{"id":"x","display_name":"Opus"},"effort":{"level":"high"},"output_style":{"name":"default"},"context_window":{"used_percentage":8.26,"total_input_tokens":99,"current_usage":{"input_tokens":500,"cache_creation_input_tokens":5000,"cache_read_input_tokens":10000,"output_tokens":3}}}'
+assert_eq "default layout, no transcript, no repository" "Model: Opus | Thinking: high | Style: default | ~
+Ctx: 8.3% | Tokens: 15.5k" "$(sl "$FULL")"
+assert_eq "null and absent fields take their separator with them" "Model: x | ~" \
+    "$(sl '{"model":{"id":"x","display_name":null},"effort":null,"context_window":{"used_percentage":null,"total_input_tokens":0,"current_usage":null}}')"
+assert_eq "fields of the wrong type are no data" "~" \
+    "$(sl '{"model":"opus","effort":[1],"output_style":{"name":{}},"context_window":{"used_percentage":"8","current_usage":7}}')"
+assert_eq "after /compact the old total is not shown" "~" "$(sl '{"context_window":{"total_input_tokens":99,"current_usage":null}}')"
+assert_eq "indented JSON" "Model: A | /x y" "$(printf '{\n "cwd" : "/x y",\n "model": {"display_name": "A"}\n}' | sl_raw)"
+assert_eq "invalid JSON: nothing, exit 0" "" "$(printf '{"model":{"display_name":"A"' | sl_raw)"
+assert_eq "no input: nothing, exit 0" "" "$(printf '' | sl_raw)"
+assert_eq "not an object: nothing, exit 0" "" "$(printf '[1]' | sl_raw)"
+assert_eq "colours, bold, and the separator in that of its segment" \
+    "$(printf '\033[1;36mModel: Opus | \033[0m\033[1;32m~\033[0m')" "$(NO_COLOR='' sl '{"model":{"display_name":"Opus"}}')"
+sl_end
+sl_setup "provider cost duration limits cache pr session worktree vim agent fast"
+now=$(date +%s)
+assert_eq "the other segments" "Provider: zai | \$0.07 | 1h1m | 5h 23.5% (1h0m) 7d 41% | Cache: 91% cold | MR !7 changes requested | Fix it | Worktree: w | INSERT | Agent: a | Fast" \
+    "$(CCS_PROVIDER=zai sl '{"cost":{"total_cost_usd":0.0650001,"total_duration_ms":3660000},"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":'$((now + 3630))'},"seven_day":{"used_percentage":41,"resets_at":'$((now - 5))'}},"prompt_cache":{"hit_ratio":0.91,"warm":false},"pr":{"number":7,"kind":"mr","review_state":"changes_requested"},"session_name":"Fix it","workspace":{"git_worktree":"w"},"vim":{"mode":"INSERT"},"agent":{"name":"a"},"fast_mode":true}')"
+assert_eq "none of them without data" "" "$(sl '{"fast_mode":false,"prompt_cache":{"hit_ratio":null}}')"
+sl_end
+
+printf '\033[1m[statusline: width]\033[0m\n'
+sl_setup "model effort session" "vim agent"
+W='{"model":{"display_name":"Opus"},"effort":{"level":"high"},"session_name":"name","vim":{"mode":"NORMAL"}}'
+assert_eq "exactly fitting" "Model: Opus | Thinking: high | name
+NORMAL" "$(COLUMNS=39 sl "$W")"
+assert_eq "one column less: the last segment goes whole" "Model: Opus | Thinking: high
+NORMAL" "$(COLUMNS=38 sl "$W")"
+assert_eq "two columns for a wide character" "Model: Opus | Thinking: high
+NORMAL" "$(COLUMNS=39 sl "$W" '{"session_name":"nam漢"}')"
+assert_eq "a line where nothing fits is left out" "NORMAL" "$(COLUMNS=12 sl "$W")"
+assert_eq "a width that is no number is no limit" "Model: Opus | Thinking: high | name
+NORMAL" "$(COLUMNS=wide sl "$W")"
+set_key _statusline padding 3
+"$CCS" statusline on >/dev/null 2>&1
+assert_eq "padding counts twice" "Model: Opus | Thinking: high
+NORMAL" "$(COLUMNS=44 sl "$W")"
+sl_end
+
+printf '\033[1m[statusline: nothing from outside controls the terminal]\033[0m\n'
+sl_setup "model dir branch session" "agent"
+ESC=$(printf '\033')
+C1=$(printf '\302\233')
+R="$TEST_CONFIG_DIR/repo"
+git init -q "$R"
+printf 'ref: refs/heads/a%s31mb\n' "$C1" > "$R/.git/HEAD"
+out=$(sl "$(jq -nc --arg d "$R" '{cwd: $d, model: {display_name: "O\u001b[31mpus\u0007"}, session_name: "a\nb\u202ec\u009b2J", agent: {name: "\u001b]0;x\u0007"}, workspace: {current_dir: "/tmp/\u001b[2Jx"}}')")
+assert_eq "names, directory and branch lose their control characters" "Model: O[31mpus | /tmp/[2Jx | ⎇ a31mb | abc2J
+Agent: ]0;x" "$out"
+printf 'ref: refs/heads/a%s[31mb\n' "$ESC" > "$R/.git/HEAD"
+rm -rf "$SL_DIR"
+assert_not_contains "a branch written by hand neither" "$ESC" "$(sl "$(jq -nc --arg d "$R" '{cwd: $d}')")"
+out=$(sl '{"session_id":"../../escape","model":{"display_name":"Opus"}}')
+assert_contains "a session id that is a path still renders" "Opus" "$out"
+assert_eq "and is no file name" "" "$(find "$TEST_CONFIG_DIR" -name '*escape*')"
+sl_end
+
+printf '\033[1m[statusline: git]\033[0m\n'
+sl_setup "branch changes ahead"
+R="$TEST_CONFIG_DIR/a repo \$x"
+git init -q "$R"
+g() { git -C "$R" -c user.name=t -c user.email=t@example.com "$@" >/dev/null 2>&1; }
+g symbolic-ref HEAD refs/heads/main
+IN=$(jq -nc --arg d "$R" '{cwd: $d}')
+expire() { sed 's/^[0-9]\{9,\} \//1000000000 \//' "$SL_DIR/s1" > "$SL_DIR/s1.x" && mv "$SL_DIR/s1.x" "$SL_DIR/s1"; }
+assert_eq "a repository without a commit has a branch" "⎇ main" "$(sl "$IN")"
+printf '1\n2\n3\n' > "$R/f"
+g add f
+g commit -qm one
+g branch up
+g branch --set-upstream-to=up
+printf '1\nx\n3\n4\n' > "$R/f"
+g commit -qam two
+printf '1\n' > "$R/f"
+printf 'untracked\n' > "$R/new"
+assert_eq "within five seconds git is not asked again" "⎇ main" "$(sl "$IN")"
+expire
+touch "$R/.git/index.lock"
+assert_eq "branch, changes and commits ahead, with the index locked" "⎇ main | (+0,-3) | ↑1" "$(sl "$IN")"
+rm -f "$R/.git/index.lock"
+assert_eq "another directory is not served from the cache" "" "$(sl)"
+g checkout -qf up
+g branch --set-upstream-to=main
+assert_eq "behind, and clean" "⎇ up | ↓1" "$(sl "$IN")"
+g checkout -q --detach
+expire
+assert_eq "a detached HEAD shows its commit" "⎇ $(git -C "$R" rev-parse --short HEAD)" "$(sl "$IN")"
+# A refresh of the index would hold index.lock while the agent commits
+touch -t 202501010000 "$R/f"
+before=$(cksum < "$R/.git/index")
+expire
+sl "$IN" >/dev/null
+assert_eq "git does not rewrite the index" "$before" "$(cksum < "$R/.git/index")"
+# What a repository says to run is not run
+printf '#!/bin/sh\ntouch "%s/ran"\n' "$TEST_CONFIG_DIR" > "$TEST_CONFIG_DIR/fsmon"
+chmod +x "$TEST_CONFIG_DIR/fsmon"
+g config core.fsmonitor "$TEST_CONFIG_DIR/fsmon"
+expire
+sl "$IN" >/dev/null
+assert_eq "the fsmonitor command of a repository does not run" "false" "$([ -e "$TEST_CONFIG_DIR/ran" ] && echo true || echo false)"
+sl_end
+
+printf '\033[1m[statusline: without git, without jq]\033[0m\n'
+sl_setup
+FARM="$TEST_CONFIG_DIR/farm"
+mkdir "$FARM"
+for f in sh jq awk dd date mv mkdir find tr rm cat; do ln -s "$(command -v "$f")" "$FARM/$f"; done
+IN=$(jq -nc --arg d "$TEST_CONFIG_DIR" '{session_id: "s2", cwd: $d, model: {display_name: "Opus"}}')
+assert_eq "no git: the rest" "Model: Opus | ~" "$(printf '%s' "$IN" | PATH="$FARM" sl_raw)"
+rm "$FARM/jq"
+assert_eq "no jq: model and directory" "Opus | $(basename "$TEST_CONFIG_DIR")" "$(printf '%s' "$IN" | PATH="$FARM" sl_raw)"
+assert_eq "no jq, no input" "" "$(printf '' | PATH="$FARM" sl_raw)"
+sl_end
+
+printf '\033[1m[statusline: reading the transcript]\033[0m\n'
+sl_setup "in out cached speed"
+{ sl_user 0; sl_said m1 2 3 5 1000 100; } > "$T"
+assert_eq "a first message" "In: 3 | Out: 5 | Cached: 1.1k | Speed: 2.5 t/s" "$(sl)"
+sl_said m1 4 3 200 1000 100 >> "$T"
+assert_eq "written again with more output: counted once" "In: 3 | Out: 200 | Cached: 1.1k | Speed: 50 t/s" "$(sl)"
+sl_said m1 4 3 200 1000 100 >> "$T"
+assert_eq "and again on a line of its own" "In: 3 | Out: 200 | Cached: 1.1k | Speed: 50 t/s" "$(sl)"
+before=$(cat "$SL_DIR/s1")
+assert_eq "nothing new: the same" "In: 3 | Out: 200 | Cached: 1.1k | Speed: 50 t/s" "$(sl)"
+assert_eq "and the state is not touched" "$before" "$(cat "$SL_DIR/s1")"
+{ sl_user 10; sl_said m2 14 4 200 0 0; } > "$TEST_CONFIG_DIR/more"
+size=$(($(wc -c < "$TEST_CONFIG_DIR/more") - 60))
+head -c "$size" "$TEST_CONFIG_DIR/more" >> "$T"
+assert_eq "a line still being written waits" "In: 3 | Out: 200 | Cached: 1.1k | Speed: 50 t/s" "$(sl)"
+tail -c 60 "$TEST_CONFIG_DIR/more" >> "$T"
+assert_eq "and counts once it is whole" "In: 7 | Out: 400 | Cached: 1.1k | Speed: 50 t/s" "$(sl)"
+{
+    sl_said sub 20 9000 9000 9000 9000 | sed 's/"isSidechain":false/"isSidechain":true/'
+    printf '{"type":"progress","timestamp":"2026-01-01T00:00:20.000Z","data":{"message":%s}}\n' "$(sl_said nested 20 9000 9000 9000 9000)"
+    printf '{"type":"user","timestamp":"2026-01-01T00:00:20.000Z","toolUseResult":{"message":%s}}\n' "$(sl_said nested 20 9000 9000 9000 9000)"
+    sl_said bad 21 0 0 0 0 | sed 's/"model":"m"/"model":"<synthetic>"/; s/"output_tokens":0/"output_tokens":9000/'
+    printf 'not json "type":"assistant" "usage"\n{"type":"assistant","usage":1,"message":null}\n{"type":"assistant","message":{"usage":{"input_tokens":"9"}}}\n\n'
+} >> "$T"
+assert_eq "subagents, errors and noise do not count" "In: 7 | Out: 400 | Cached: 1.1k | Speed: 50 t/s" "$(sl)"
+cp "$SL_DIR/s1" "$TEST_CONFIG_DIR/state"
+{ sl_user 30; sl_said m3 34 3 200 0 0; } >> "$T"
+sl >/dev/null
+# A refresh that started earlier and ends later puts an older state back
+cp "$TEST_CONFIG_DIR/state" "$SL_DIR/s1"
+assert_eq "an older state coming back loses and doubles nothing" "In: 10 | Out: 600 | Cached: 1.1k | Speed: 50 t/s" "$(sl)"
+{ sl_user 40; sl_said m4 44 3 200 0 0; } >> "$T"
+for i in 1 2 3 4 5 6; do sl > "$TEST_CONFIG_DIR/par.$i" & done
+wait
+assert_eq "overlapping refreshes agree" "In: 13 | Out: 800 | Cached: 1.1k | Speed: 50 t/s" "$(sort -u "$TEST_CONFIG_DIR"/par.*)"
+assert_eq "and leave no temporary file" "s1" "$(ls "$SL_DIR")"
+for f in "$SL_DIR:700" "$SL_DIR/s1:600"; do
+    assert_eq "private: $(basename "${f%:*}")" "${f##*:}" "$(stat -c '%a' "${f%:*}" 2>/dev/null || stat -f '%A' "${f%:*}")"
+done
+{ sl_user 0; sl_said n1 1 1 10 0 0; } > "$T"
+assert_eq "a shorter transcript is read from the start" "In: 1 | Out: 10 | Speed: 10 t/s" "$(sl)"
+{ sl_user 0; sl_said n2 2 2 20 0 0; sl_user 9; sl_said n3 10 2 20 0 0; } > "$T"
+assert_eq "so is a longer one that is another" "In: 4 | Out: 40 | Speed: 13.3 t/s" "$(sl)"
+printf 'junk\n' > "$SL_DIR/s1"
+assert_eq "and after a damaged state" "In: 4 | Out: 40 | Speed: 13.3 t/s" "$(sl)"
+rm -f "$T"
+assert_eq "a transcript that is gone is no error" "In: 4 | Out: 40 | Speed: 13.3 t/s" "$(sl)"
+sl_end
+
+printf '\033[1m[statusline: long lines and long transcripts]\033[0m\n'
+sl_setup "in out cached speed"
+blob() { awk -v n="$1" 'BEGIN { s = "abcdefghijklmnop"; while (length(s) < 65536) s = s s; for (i = 0; i < n; i++) printf "%s", s }'; }
+{ sl_user 0; sl_said a1 4 1 40 0 0; printf '{"type":"user","message":{"content":[{"data":"'; blob 40; printf '"}]},"timestamp":"2026-01-01T00:00:10.000Z"}\n'; sl_said a2 14 1 40 0 0; } > "$T"
+assert_eq "a line of several megabytes is stepped over, its time is not lost" "In: 2 | Out: 80 | Speed: 10 t/s" "$(sl)"
+printf '{"type":"user","message":{"content":[{"data":"' >> "$T"
+blob 20 >> "$T"
+assert_eq "the same while it is being written" "In: 2 | Out: 80 | Speed: 10 t/s" "$(sl)"
+blob 20 >> "$T"
+assert_eq "in the middle of it" "In: 2 | Out: 80 | Speed: 10 t/s" "$(sl)"
+{ printf '"}]},"timestamp":"2026-01-01T00:00:20.000Z"}\n'; sl_said a3 24 1 40 0 0; } >> "$T"
+assert_eq "and after its end" "In: 3 | Out: 120 | Speed: 10 t/s" "$(sl)"
+i=0
+: > "$T"
+while [ "$i" -lt 30 ]; do
+    { sl_user 0; printf '{"type":"system","x":"'; blob 10; printf '"}\n'; sl_said "b$i" 4 1 40 0 0; } >> "$T"
+    i=$((i + 1))
+done
+assert_eq "twenty megabytes are not read at once" "Counting tokens" "$(sl)"
+sl >/dev/null
+assert_eq "but over a few refreshes" "In: 30 | Out: 1.2k | Speed: 10 t/s" "$(sl)"
+mkdir "$TEST_CONFIG_DIR/shim"
+printf '#!/bin/sh\necho "$*" >> "%s/dd"\nexec %s "$@"\n' "$TEST_CONFIG_DIR" "$(command -v dd)" > "$TEST_CONFIG_DIR/shim/dd"
+chmod +x "$TEST_CONFIG_DIR/shim/dd"
+{ sl_user 0; sl_said last 4 1 40 0 0; } >> "$T"
+assert_eq "what was added since is counted" "In: 31 | Out: 1.2k | Speed: 10 t/s" "$(PATH="$TEST_CONFIG_DIR/shim:$PATH" sl)"
+assert_eq "with one read" "1" "$(wc -l < "$TEST_CONFIG_DIR/dd" | tr -d ' ')"
+skip=$(sed -n 's/.*skip=\([0-9]*\).*/\1/p' "$TEST_CONFIG_DIR/dd")
+assert_eq "from where the last one stopped" "true" "$([ "$((skip * 4096))" -gt 19000000 ] && echo true || echo false)"
+sl_end
+
+printf '\033[1m[statusline: old sessions are forgotten]\033[0m\n'
+sl_setup "model in"
+{ sl_user 0; sl_said a1 4 1 40 0 0; } > "$T"
+mkdir -p "$SL_DIR"
+touch -t 202501010000 "$SL_DIR/old"
+touch "$SL_DIR/recent"
+sl >/dev/null
+assert_eq "a new session clears those of last week" "recent
+s1" "$(ls "$SL_DIR")"
+"$CCS" reset >/dev/null 2>&1
+assert_eq "reset keeps the status line" "$SL" "$(jq -r .statusLine.command "$SETTINGS")"
+sl_end
+
+printf '\033[1m[statusline: doctor]\033[0m\n'
+sl_setup
+assert_contains "installed" "status line on" "$("$CCS" doctor 2>&1)"
+printf '# older\n' >> "$SL"
+assert_contains "a script from another version" "older than this ccs" "$("$CCS" doctor 2>&1)"
+assert_contains "status says it too" "older than this ccs" "$("$CCS" statusline status 2>&1)"
+"$CCS" statusline on >/dev/null 2>&1
+set_key _statusline line1 "model"
+assert_contains "a layout changed since" "ccs statusline on" "$("$CCS" doctor 2>&1 | grep 'status line')"
+rm -f "$SL"
+assert_contains "a script that is gone" "missing script" "$("$CCS" doctor 2>&1 | grep 'fail.*status line')"
+for c in "npx -y ccstatusline@latest" "/opt/bin/node /x/line.js" "bunx line"; do
+    jq -n --arg c "$c" '{statusLine: {type: "command", command: $c}}' > "$SETTINGS"
+    assert_contains "a note on '$c'" "ccs statusline on" "$("$CCS" doctor 2>&1 | grep 'ok.*status line')"
+done
+printf '{"statusLine":{"type":"command","command":"~/.claude/statusline.sh"}}\n' > "$SETTINGS"
+assert_not_contains "none on a script of the user's" "status line" "$("$CCS" doctor 2>&1)"
+sl_end
+
+printf '\033[1m[statusline: purge]\033[0m\n'
+setup
+SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
+mkdir -p "$TEST_CONFIG_DIR/.claude"
+printf '{"statusLine":{"type":"command","command":"mine.sh"}}\n' > "$SETTINGS"
+"$CCS" statusline on >/dev/null 2>&1
+"$CCS" purge >/dev/null 2>&1
+assert_eq "purge gives the previous status line back" '{"statusLine":{"type":"command","command":"mine.sh"}}' "$(jq -c . "$SETTINGS")"
+assert_eq "and removes the rest" "false" "$([ -e "$TEST_CONFIG_DIR/.claude-provider" ] && echo true || echo false)"
+teardown
+
+printf '\033[1m[statusline: provider name at launch]\033[0m\n'
+setup
+SHIM_DIR=$(mktemp -d)
+# shellcheck disable=SC2016  # expanded by the shim
+printf '#!/bin/sh\necho "PROVIDER:${CCS_PROVIDER-unset}"\n' > "$SHIM_DIR/claude"
+chmod +x "$SHIM_DIR/claude"
+set_all_keys "test-key-123"
+assert_eq "a third-party launch names its provider" "PROVIDER:zai" "$(PATH="$SHIM_DIR:$PATH" "$CCS" with zai 2>/dev/null)"
+assert_eq "so does [anthropic]" "PROVIDER:anthropic" "$(PATH="$SHIM_DIR:$PATH" "$CCS" with anthropic 2>/dev/null)"
+assert_eq "the native login has none, an inherited one included" "PROVIDER:unset" "$(CCS_PROVIDER=zai PATH="$SHIM_DIR:$PATH" "$CCS" with claude 2>/dev/null)"
+"$CCS" use zai >/dev/null 2>&1
+assert_contains "ccs env exports it" "export CCS_PROVIDER='zai'" "$("$CCS" env 2>/dev/null)"
+"$CCS" use claude >/dev/null 2>&1
+assert_contains "and unsets it for the native login" "unset CCS_PROVIDER" "$("$CCS" env 2>/dev/null)"
+rm -rf "$SHIM_DIR"
+teardown
 
 # -- Context window: pinned via config --
 printf '\033[1m[context window: config pin]\033[0m\n'
@@ -2894,6 +3241,36 @@ sync_init_repo
 "$CCS" purge >/dev/null 2>&1
 assert_not_contains "purge removes every ccs hook reference" "claude-provider" "$(cat "$SETTINGS")"
 assert_exit "settings still valid JSON after purge" "0" jq empty "$SETTINGS"
+teardown
+
+# -- The status line script exists on this machine only, like the hooks --
+printf '\033[1m[sync: status line]\033[0m\n'
+sync_setup
+make_claude_home
+SETTINGS="$CLAUDE_HOME/settings.json"
+SL="$TEST_CONFIG_DIR/.claude-provider/hooks/statusline.sh"
+remote_line() { remote_files >/dev/null; jq -c .statusLine "$TEST_CONFIG_DIR/verify/settings.json"; }
+sync_init_repo
+"$CCS" statusline on >/dev/null 2>&1
+"$CCS" sync push >/dev/null 2>&1
+assert_eq "push publishes no status line of ccs" "null" "$(remote_line)"
+assert_eq "and keeps it here" "$SL" "$(jq -r .statusLine.command "$SETTINGS")"
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "pull puts it back" "$SL" "$(jq -r .statusLine.command "$SETTINGS")"
+"$CCS" statusline off >/dev/null 2>&1
+printf '{"model":"opus","statusLine":{"type":"command","command":"mine.sh"}}\n' > "$SETTINGS"
+"$CCS" sync push >/dev/null 2>&1
+"$CCS" statusline on >/dev/null 2>&1
+"$CCS" sync push >/dev/null 2>&1
+assert_eq "the user's own keeps travelling while ours is on" '{"type":"command","command":"mine.sh"}' "$(remote_line)"
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "pull puts ours back over it" "$SL" "$(jq -r .statusLine.command "$SETTINGS")"
+( cd "$TEST_CONFIG_DIR/verify" && printf '{"model":"opus","statusLine":{"type":"command","command":"theirs.sh"}}\n' > settings.json \
+    && git -c user.name=t -c user.email=t@example.com commit -qam other && git push -q ) >/dev/null 2>&1
+"$CCS" sync pull >/dev/null 2>&1
+assert_eq "one set on another machine since is not disturbed" "theirs.sh" "$(jq -r .statusLine.command "$SETTINGS")"
+"$CCS" statusline off >/dev/null 2>&1
+assert_eq "nor by off" "theirs.sh" "$(jq -r .statusLine.command "$SETTINGS")"
 teardown
 
 # -- Auto sync never blocks a launch --
@@ -5366,7 +5743,7 @@ assert_eq "description present and within the 1024-char limit" "true" \
     "$([ -n "$desc" ] && [ "${#desc}" -le 1024 ] && echo true || echo false)"
 # The commands an agent changes things with, and every pack ccs ships — read
 # from ccs itself, so a new pack the skill does not mention fails here
-for c in use with config pack sync notify caffeine relaunch doctor status reset purge \
+for c in use with config pack sync notify statusline caffeine relaunch doctor status reset purge \
          $(sed -n 's/^PACK_NAMES="\(.*\)"$/\1/p' "$CCS"); do
     assert_eq "the skill covers '$c'" "true" "$(grep -qw -- "$c" "$SKILL" && echo true || echo false)"
 done

@@ -4,19 +4,20 @@
 
 ## Project overview
 
-`ccs` (Claude Code Switch) is a minimal POSIX sh script for switching Claude Code between AI providers — including a `[claude]` provider that switches to *nothing*, i.e. claude on its own login — for backing up the `~/.claude` config that makes a good install, and for keeping the machine awake while a session runs. It is a **sidecar tool** — `claude` always works as-is. Provider switching only injects env vars into the child process spawned when running `ccs` (defaults to launch); the three commands that do write to `~/.claude` are listed under Core principle below.
+`ccs` (Claude Code Switch) is a minimal POSIX sh script for switching Claude Code between AI providers — including a `[claude]` provider that switches to *nothing*, i.e. claude on its own login — for backing up the `~/.claude` config that makes a good install, and for keeping the machine awake while a session runs. It is a **sidecar tool** — `claude` always works as-is. Provider switching only injects env vars into the child process spawned when running `ccs` (defaults to launch); the four commands that do write to `~/.claude` are listed under Core principle below.
 
 ## Core principle
 
 **`claude` must always work on its own.** `ccs` never modifies the user's shell, dotfiles, or Claude Code config. All state lives in `~/.claude-provider/` and env vars only exist inside the `ccs` subprocess (set in ccs's own environment, then `exec claude`).
 
-**Three exceptions, all opt-in:**
+**Four exceptions, all opt-in:**
 
 1. `ccs notify on|off` edits `~/.claude/settings.json` (one `Notification` hook). Backed up to `~/.claude-provider/settings-backup.json`, fully reversed by `notify off`. Requires jq. It never sets `preferredNotifChannel`; it only gives back the value an older ccs had forced, when migrating that install.
 2. `ccs pack on|off <pack>` sets/restores the keys of a named pack in `~/.claude/settings.json`, and for `guard` / `no-trace` attaches a `PreToolUse` hook (see Packs below). Previous values recorded in `~/.claude-provider/packs-state.json`. Requires jq.
 3. `ccs sync pull|import` writes into `~/.claude`, restricted to `$SYNC_PATHS`; `ccs sync hooks on` adds `SessionStart`/`SessionEnd` entries to `~/.claude/settings.json`. Every write is preceded by a snapshot into `~/.claude-provider/sync-backup/<timestamp>/`. Requires git.
+4. `ccs statusline on|off` sets/restores `statusLine` in `~/.claude/settings.json` (see Status line below). Previous value recorded in `~/.claude-provider/statusline-state.json`. Requires jq.
 
-`purge` detaches both hook families before deleting anything — but never lets that stop it. The
+`purge` detaches both hook families and gives the previous status line back before deleting anything — but never lets that stop it. The
 guard is a `grep` for the hook marker, so a hand-edited `settings.json` with a trailing comma still
 reaches `jq`, which exits non-zero and used to kill `purge` under `set -e` before it removed a
 thing. It now checks validity first and says what the user has to clean up by hand.
@@ -45,7 +46,7 @@ thing. It now checks validity first and says what the user has to clean up by ha
 - **Sync state**: `~/.claude-provider/sync/` (git working copy), `sync-backup/<timestamp>/`
   (pre-restore snapshots), `sync-state` (last sync epoch + commit). All survive `reset`, all
   removed by `purge`
-- **No language runtimes**: no python, no node. Four CLI dependencies, none fatal: `jq` (notify,
+- **No language runtimes**: no python, no node. Four CLI dependencies, none fatal: `jq` (notify, statusline,
   and settings.json handling in sync), `llm-models` (context windows), `git` (sync), `gh` (only
   `sync init --gist-new` / `--repo-new`). All degrade gracefully at runtime so a manual `curl`
   install still works
@@ -77,7 +78,7 @@ thing. It now checks validity first and says what the user has to clean up by ha
   all. Guarding on the key (not the section name) makes it idempotent and leaves a config that
   already has a native provider alone. It never rewrites an existing `[_defaults]`: an install in
   place keeps the provider it was on, and only new configs default to `claude`
-- **Not a third exception to the zero-interference principle**: it writes only to
+- **Not another exception to the zero-interference principle**: it writes only to
   `~/.claude-provider/`, never to `~/.claude`
 
 ## Key design decisions
@@ -136,7 +137,7 @@ thing. It now checks validity first and says what the user has to clean up by ha
   `\n` was written as a real newline and split the `key=value` line in two, leaving a malformed
   config and a credential truncated at the first backslash. `write_defaults` follows the same rule.
   Section and key stay `-v` — they are regex operands, already restricted by `valid_ident`
-- **Sections starting with `_` are reserved** (`[_defaults]`, `[_sync]`): parsed into `cfg_*` like
+- **Sections starting with `_` are reserved** (`[_defaults]`, `[_sync]`, `[_statusline]`): parsed into `cfg_*` like
   any other but never added to `$PROVIDERS`, so they stay out of `ccs list` and `ccs use`. Adding a
   new settings section means picking a `_` name, nothing else
 - All writes to `~/.claude/settings.json` go through `settings_prepare` / `settings_attach_hook` /
@@ -181,7 +182,7 @@ skills/claude-code-switch/SKILL.md
 
 ## Commands
 
-`ccs use|list|status|config|launch|with|env|models|notify|pack|caffeine|relaunch|sync|doctor|reset|purge|help|version|completion`
+`ccs use|list|status|config|launch|with|env|models|notify|statusline|pack|caffeine|relaunch|sync|doctor|reset|purge|help|version|completion`
 
 Four short aliases are dispatched too — `ls`, `st`, `cfg`, `run` — and they are part of
 `$CCS_COMMANDS`, both completion heredocs and `cmd_help()`. They existed undocumented in all
@@ -258,7 +259,7 @@ config.
   `auto_context` as another launch-shaping default. Absent key = off, so old configs need no
   migration. With `include_ccs=true` it travels through `sync_merge_ccs_config` like any other
   non-`[_sync]` key, which is intended
-- **This is not a third exception to the zero-interference principle**: it writes only to
+- **This is not another exception to the zero-interference principle**: it writes only to
   `~/.claude-provider/config` and never touches `~/.claude`
 - `ccs env` cannot carry it — a sleep assertion is a process, not a variable. It prints a note on
   **stderr** so `eval "$(ccs env)"` keeps a clean stdout
@@ -343,7 +344,7 @@ config.
   the after-"reset" rule, no duplicate `--continue`, status passthrough, stream separation, and the
   caffeinated wait. The `script(1)` path was checked by hand on macOS by running ccs under an outer
   `script` (the shim saw a tty and `RESUMED:--continue` came back)
-- **Not a third exception to the zero-interference principle**: it writes `[_defaults] relaunch=`
+- **Not another exception to the zero-interference principle**: it writes `[_defaults] relaunch=`
   only, never `~/.claude`
 - **Nested launches skip it.** `relaunch_mode` is what a launch does and returns `off` when
   `is_nested` and `RELAUNCH_OVERRIDE` is empty (`--relaunch` still wins); `relaunch_setting` is the
@@ -681,6 +682,56 @@ config.
 - `test.sh` runs the hook with every terminal variable `env -u`'d and an `osascript` /
   `notify-send` shim that journals its argv, so the macOS runner never shows anything; `uname` is
   shadowed to reach both desktop fallbacks on either runner
+
+## Status line (`ccs statusline`)
+
+- **The refresh is what costs, not ccs.** Claude Code runs the command at every message and mode
+  change, and cancels it when the next one comes, so `on` generates a standalone
+  `~/.claude-provider/hooks/statusline.sh` (heredoc in `statusline_script`): a refresh never parses
+  `ccs`. The layout of `[_statusline]` is baked into its first lines, which is why a config change
+  needs another `on`; `statusline_fresh` compares the installed file with what would be generated,
+  and `doctor` / `status` say when they differ. Written next to itself and renamed: a shell reads
+  its script as it runs it
+- **Budget: every process under 10 MB, a refresh under ~60 ms, no runtime.** One `jq` does the sums
+  and the rendering; `sh` finds the three fields it needs before that with parameter expansions (jq
+  only for an escaped or indented value); then `date`, `dd`, `awk`, `mv`. Measure before adding a fork
+- **`refreshInterval` is never set**, and a value already in stdin is never taken from the
+  transcript. Format: code.claude.com/docs/en/statusline. Any field can be absent or `null`; one of
+  the wrong type counts as absent
+- **git**: `--no-optional-locks` and `diff.autoRefreshIndex=false` (a refresh must never hold
+  `index.lock` while the agent commits, and `git diff` rewrites the index whatever the first says),
+  no untracked files, no submodules, `core.fsmonitor=false` (a repository names that command) and
+  `GIT_NO_LAZY_FETCH` (no network). The commands run side by side, at most every 5 s, and what
+  they said is kept with the directory in the session's state file
+- **State**: `~/.claude-provider/statusline/<session id>`, 600, five lines — version, `<offset> <cut>
+  <mark>`, sums (JSON), `<epoch> <directory>`, git. Always written whole, temp + `mv`: position and
+  sums can only change together, so a killed refresh changes nothing and an older state that comes
+  back is only read forward again. A new session removes the files not touched for a week
+- **Transcript**: `dd` from the 4 KB block before the offset, 768 KB at a time, at most 14 of them
+  (~0.3 s, under Claude Code's own debounce); `awk` holds one line, never more than a window. It
+  is a sieve: lines that may be a message go to `jq`, which decides on `type`, `isSidechain` and
+  `model` (`<synthetic>` errors do not count); of user lines only the timestamp goes. `mark` is a
+  checksum of the 40 bytes before the offset: a truncated or replaced file does not match, and is
+  read from 0. A line longer than a window is stepped over with `cut=1`: no answer is that long. An
+  unfinished last line is left for the next refresh; the `\001` printed after `dd` is what tells it
+  from a finished one
+- **A message is written on several lines** with the same id and growing or repeated counts:
+  `message` keeps the last id and counts, and adds the difference
+- **Speed** is output tokens over the time from the last user line (prompt or tool result) before a
+  message, or the end of the message before, to its last line; main conversation on both sides.
+  Never `cost.total_api_duration_ms`, which includes subagents. Over an hour is ignored
+- `text` strips C0, DEL, C1 (as UTF-8 too), bidi and line separators from everything that comes
+  from outside. git allows C1 in a branch name. Add a segment through `text`
+- **The `provider` segment reads `CCS_PROVIDER`**, exported by the two provider launches and by
+  `ccs env`: a section name, never a URL or a key. The native login sets nothing, so it is in
+  `$CCS_SCRUB` and the segment stays empty
+- **`off` restores `previous` only while `statusLine` still runs our script.** `sync` treats it like
+  the hooks: `statusline_strip` publishes what `off` would leave, so a status line of the user's own
+  keeps travelling; `statusline_reattach` puts ours back only when the restore left exactly that —
+  anything else was chosen elsewhere and stays
+- Adding a segment: `$STATUSLINE_SEGMENTS`, a branch of `segment` in the jq program, the table of
+  the README, `cmd_help()`. No single quote inside the jq and awk programs, comments included
+- `test.sh`: `sl` renders an input, and `sl_end` fails a section if anything reached stderr
 
 ## Packs (`ccs pack`)
 

@@ -16,10 +16,11 @@ Inspired by [foreveryh/claude-code-switch](https://github.com/foreveryh/claude-c
 - **Right-sized context window**: detects each model's real window so auto-compact stops assuming 200k
 - **Config backup & sync**: push `~/.claude` to a gist or private repo, restore it on any machine
 - **Settings packs**: `ccs pack on privacy no-trace guard` — no telemetry, no Claude attribution in anything you publish, secrets and force pushes out of reach in `bypassPermissions`; `ccs pack off` puts back exactly what was there
+- **Light status line**: `ccs statusline on` — model, git, context and session tokens, without Node and under 10 MB a process; `off` puts back the one you had
 - **Keep awake**: `ccs caffeine on` stops the machine sleeping mid-session, for exactly as long as claude runs
 - **Agent-friendly**: run from inside Claude Code, Codex or OpenCode, `ccs with <provider> -p …` fails fast on a 429, never waits hours for a usage reset and skips the launch sync — see [Using ccs from an agent](#using-ccs-from-an-agent-claude-code-codex-opencode)
 - **Tiny footprint**: pure POSIX sh — no python, no node; `jq`, `llm-models`, `git` and `gh` are all optional, and each feature degrades instead of breaking when one is missing
-- **Zero interference**: switching provider never touches your shell, your dotfiles or your Claude Code config. Only `ccs notify`, `ccs pack` and `ccs sync` write to `~/.claude` — all explicit opt-in, all reversible, all backed up first
+- **Zero interference**: switching provider never touches your shell, your dotfiles or your Claude Code config. Only `ccs notify`, `ccs statusline`, `ccs pack` and `ccs sync` write to `~/.claude` — all explicit opt-in, all reversible, all backed up first
 - **Direct launch**: `ccs` starts Claude Code with the right env vars (scoped to that process)
 - **Shell integration** (optional): `eval "$(ccs env)"` exports vars to your current session
 - **API key validation**: clear errors when a provider is not configured
@@ -34,7 +35,7 @@ brew install maxgfr/tap/claude-code-switch
 ```
 
 That also installs [`llm-models`](https://github.com/maxgfr/llm-models) (context-window sizing) and
-`jq` (notifications).
+`jq` (notifications, status line).
 
 ### Manual
 
@@ -49,7 +50,7 @@ ccs config
 
 This path skips the dependencies Homebrew would have installed. `ccs` runs fine without them, but
 add [`llm-models`](https://github.com/maxgfr/llm-models) for context-window sizing and `jq` for
-`ccs notify` when you want those.
+`ccs notify` and `ccs statusline` when you want those.
 
 `ccs sync` additionally needs `git` (and `gh`, only to create a gist or repo for you). Everything
 else works without them.
@@ -137,6 +138,8 @@ COMMANDS
                                 refresh also re-picks every model=auto provider
     models refresh <provider>   Refresh one provider, active or not
     notify on|off|status|test   Desktop notifications when Claude needs you
+    statusline on|off           A light status line for Claude Code
+    statusline status|test      Its segments / a sample of it
     pack [list]                 Reversible settings packs, and which are on
     pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous, bypass
     pack status <pack>          Each setting of a pack, ok or not
@@ -349,7 +352,7 @@ opus_model=kimi-k2.5    # an explicit tier still wins over its auto pick
   (see [Relaunch when the usage limit resets](#relaunch-when-the-usage-limit-resets))
 
 Sections whose name starts with `_` are **reserved**: they hold settings, never providers, so they
-never show up in `ccs list`. Alongside `[_defaults]` there is `[_sync]`, normally written by
+never show up in `ccs list`. Alongside `[_defaults]` there is `[_statusline]` (see [Status line](#status-line)) and `[_sync]`, normally written by
 `ccs sync init`:
 
 ```ini
@@ -499,7 +502,7 @@ auto_context=false          # disable the lookup entirely
   `[claude-code:unrecognized_model] {"model":"glm-5.3",...}`. That one is only silenced by mapping
   the id in the `modelOverrides` setting — which would make Claude Code resolve your model to an
   Anthropic one and *ignore the window you just set*. `ccs` deliberately does not do that, and does
-  not write to `~/.claude/settings.json` outside `ccs notify`, `ccs pack` and `ccs sync`.
+  not write to `~/.claude/settings.json` outside `ccs notify`, `ccs statusline`, `ccs pack` and `ccs sync`.
 - A model missing from the catalogue (Doubao/Volcengine, for instance) simply gets no window, and
   `ccs` behaves as it did before. Pin it with `context_tokens=`.
 
@@ -554,7 +557,74 @@ Tips:
 - If you set `preferredNotifChannel` to `notifications_disabled`, Ghostty, Kitty and iTerm2 stay
   silent — `ccs notify on` warns, and leaves it as you set it.
 
-> **Note:** `ccs notify on` is one of the three exceptions to the zero-interference principle (the others are `ccs pack` and `ccs sync`): it adds one `Notification` hook to `~/.claude/settings.json`. It is explicit opt-in, backs up your settings to `~/.claude-provider/settings-backup.json`, and `ccs notify off` removes the hook. The script lives in `~/.claude-provider/hooks/`. Upgrading from an older ccs, which forced `preferredNotifChannel` off and added a `Stop` hook, undoes both on the next `notify on` or `notify off`.
+> **Note:** `ccs notify on` is one of the four exceptions to the zero-interference principle (the others are `ccs statusline`, `ccs pack` and `ccs sync`): it adds one `Notification` hook to `~/.claude/settings.json`. It is explicit opt-in, backs up your settings to `~/.claude-provider/settings-backup.json`, and `ccs notify off` removes the hook. The script lives in `~/.claude-provider/hooks/`. Upgrading from an older ccs, which forced `preferredNotifChannel` off and added a `Stop` hook, undoes both on the next `notify on` or `notify off`.
+
+## Status line
+
+A [status line](https://code.claude.com/docs/en/statusline) for Claude Code, as light as ccs could
+make it:
+
+```sh
+ccs statusline on       # statusLine in ~/.claude/settings.json runs a small sh script
+ccs statusline test     # Print a sample
+ccs statusline status   # On or off, and which segments
+ccs statusline off      # Put back the status line you had, or none
+```
+
+```
+Model: Opus 5.6 | Thinking: high | Style: default | ~/code/app | ⎇ main | (+42,-10) | ↑1
+Ctx: 23% | Tokens: 45.6k | In: 1.3k | Out: 94.2k | Cached: 4.1M | Speed: 78.3 t/s
+```
+
+**Requires [jq](https://jqlang.org)**, like `ccs notify`. Choose the segments of each line in the
+config, then run `ccs statusline on` again:
+
+```ini
+[_statusline]
+line1=model effort style dir branch changes ahead
+line2=context tokens in out cached speed
+padding=0
+```
+
+| Segment | Shows |
+|---------|-------|
+| `model` `effort` `style` | The model, its reasoning effort, the output style |
+| `dir` | The working directory, your home as `~` |
+| `branch` `changes` `ahead` | The branch (or commit), lines added and removed in tracked files since the last commit, commits ahead of and behind the upstream. Asked from git at most every 5 seconds |
+| `context` | How full the context is, as Claude Code computes it: a share of the auto-compact window |
+| `tokens` | The tokens in the context now |
+| `in` `out` `cached` | Tokens of the session: input that was not cached, output, and cache reads plus writes. Main conversation only, without subagents |
+| `speed` | Output tokens per second over the session, see below |
+| `provider` | The provider `ccs` launched with; nothing on the native login or when `claude` was started without ccs |
+| `cost` `duration` | Claude Code's estimate in dollars, and how long the session has been open |
+| `limits` | The 5-hour and 7-day limits, with the time until each resets |
+| `cache` | Prompt cache hit ratio, and whether the cache is warm |
+| `pr` `session` `worktree` `vim` `agent` `fast` | The open pull request and its review, the session name, the worktree, the vim mode, the agent, fast mode |
+
+- A segment without data is left out with its separator. One that does not fit the terminal is
+  dropped whole, from the end of the line. `NO_COLOR` is respected.
+- **`speed` is the output tokens of the answers divided by the time spent waiting for them.** For
+  each answer that time runs from the message it replies to (your prompt, or the last tool result)
+  to its last line, so it includes the time to the first token, not the time tools or you take. It
+  counts the main conversation on both sides; Claude Code's own API duration also includes
+  subagents, and is not used. An answer that took over an hour, such as over a closed lid, is ignored.
+- **The transcript is not read again at every refresh.** Session totals are kept in
+  `~/.claude-provider/statusline/`, one small file per session (numbers and the last message id,
+  mode `600`), and each refresh reads only what was added. A long session that has not been counted
+  yet is read about 10 MB at a time: the line says `Counting tokens` until the end is reached.
+- Names that come from outside, such as a branch or a session name, are stripped of control
+  characters, so they cannot drive your terminal.
+- After an upgrade of ccs, `ccs doctor` tells when the script is older than ccs: run
+  `ccs statusline on` again.
+
+What a refresh costs, measured on an Apple silicon Mac: 13 to 25 ms when git was asked less than 5
+seconds ago, 28 to 55 ms otherwise, depending on what else runs, with every process under 10 MB (git
+needs more on a very large repository). The first refresh of a 300 MB transcript takes about 0.3 s, and it is counted after 30 of them.
+
+> **Note:** `ccs statusline on` writes `statusLine` to `~/.claude/settings.json`, an opt-in exception
+> to the zero-interference principle. The previous value is recorded first and `off` restores it,
+> unless `statusLine` was changed since: then it is left alone. `ccs sync push` publishes the status
+> line you had before, never the ccs one, whose script exists on this machine only.
 
 ## Packs
 
@@ -969,7 +1039,7 @@ stripped so nobody importing your config ends up pointing at your remote. On the
 is only ever written when the local one is empty — **a pull can never cost you an API key**. An
 additive pull also keeps every value you changed since the last sync.
 
-> **Note:** `ccs sync` is the second exception to the zero-interference principle: `pull` and
+> **Note:** `ccs sync` is another exception to the zero-interference principle: `pull` and
 > `import` write into `~/.claude`. Both are explicit commands, both snapshot first, and nothing
 > outside the allow-list above is ever read or written. `ccs sync off` forgets the remote and
 > leaves every file alone.
@@ -986,17 +1056,19 @@ bounded by the same 5 s budget as the auto sync and never prompting for a passwo
 
 - **fail** — `claude` missing from `PATH`; the active provider has no key or is gone from the
   config; that config, `~/.claude/settings.json` or the state of the packs cannot be read; `~/.claude/settings.json` is not valid JSON; a ccs hook in it points to a script that no
-  longer exists (regenerate with `ccs notify on` / `ccs sync hooks on`, or detach with `off`); the
+  longer exists (regenerate with `ccs notify on` / `ccs statusline on` / `ccs sync hooks on`, or detach with `off`); the
   sync remote does not exist or refuses git's credentials — with the fix: create it
   (`ccs sync init --repo-new <name>`), correct the URL (`ccs config set _sync remote <url>`), or
   turn sync off (`ccs sync off`)
 - **warn** — an optional tool is missing (`jq`, `git`, `llm-models`) with what that switches off;
   `model=auto` is configured but llm-models is missing or older than 1.4 (no `latest` command);
   caffeine is on but no keep-awake tool works here (WSL included); a config section the parser
-  skips; permissions looser than `700` on `~/.claude-provider` or `600` on `config` / `active`;
+  skips; the status line script was written by another ccs version or before the last change of
+  `[_statusline]` (`ccs statusline on` renews it); permissions looser than `700` on `~/.claude-provider` or `600` on `config` / `active`;
   the sync remote could not be reached at all (offline, DNS, timeout — not claimed missing)
 - **info as ok** — the active provider, the sync remote (reachable) and whether its working copy
-  exists; when run from inside an agent, which agent and the nested defaults its launches get
+  exists; a status line that starts Node or Bun at every refresh; when run from inside an agent,
+  which agent and the nested defaults its launches get
 
 ## Shell integration
 
@@ -1053,6 +1125,7 @@ that branch unsets them and `exec`s nothing but `claude`, plus the keep-awake wr
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | Third-party — maps to `haiku_model` in config      |
 | `CLAUDE_CODE_SUBAGENT_MODEL`    | Third-party — uses `model`                         |
 | `ANTHROPIC_SMALL_FAST_MODEL`    | Third-party — uses `haiku_model`                   |
+| `CCS_PROVIDER`                  | Any provider but the native login — its name, for the status line |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`| Third-party — the model's real context window      |
 | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | Third-party — the model's real output limit        |
 
@@ -1064,7 +1137,8 @@ when it is fresh). Run `ccs reset` to go
 back to plain `claude` (keys stay in the config), or `ccs purge` to remove all ccs data.
 
 Everything ccs owns lives in `~/.claude-provider/`: `config`, `active`, `models-cache`,
-`hooks/` (notify, sync, packs), `packs-state.json`, `sync/` (the git working copy) and `sync-backup/` (the snapshots taken
+`hooks/` (notify, status line, sync, packs), `statusline-state.json` (the status line you had before) and
+`statusline/` (its position in the transcript of recent sessions), `packs-state.json`, `sync/` (the git working copy) and `sync-backup/` (the snapshots taken
 before a restore). `ccs reset` clears `active` and the default that `ccs use` saved with it (one you set by hand to another provider stays); `ccs purge` removes the lot.
 
 ## Contributing

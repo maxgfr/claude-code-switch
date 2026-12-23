@@ -10,6 +10,9 @@ CONFIG_FILE="${CONFIG_DIR}/config"
 ACTIVE_FILE="${CONFIG_DIR}/active"
 HOOKS_DIR="${CONFIG_DIR}/hooks"
 NOTIFY_STATE_FILE="${CONFIG_DIR}/notify-state"
+STATUSLINE_SCRIPT="${HOOKS_DIR}/statusline.sh"
+STATUSLINE_STATE_FILE="${CONFIG_DIR}/statusline-state.json"   # the statusLine that was there before
+STATUSLINE_DIR="${CONFIG_DIR}/statusline"     # what the script keeps, one file per session
 MODELS_CACHE="${CONFIG_DIR}/models-cache"
 MODELS_CACHE_TTL=604800   # 7 days — context windows change on model releases
 MODELS_CACHE_AUTO_TTL=86400   # 24 h — a model=auto pick should follow a release within a day
@@ -58,7 +61,7 @@ NESTED_MARKER=""                              # set by nested_detect: the variab
 CCS_SCRUB="-u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL \
 -u ANTHROPIC_MODEL -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL \
 -u ANTHROPIC_DEFAULT_HAIKU_MODEL -u CLAUDE_CODE_SUBAGENT_MODEL -u ANTHROPIC_SMALL_FAST_MODEL \
--u CLAUDE_CODE_MAX_CONTEXT_TOKENS -u CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+-u CLAUDE_CODE_MAX_CONTEXT_TOKENS -u CLAUDE_CODE_MAX_OUTPUT_TOKENS -u CCS_PROVIDER"
 # --- Automatic model choice (see `model=auto`) ---
 # Filled by resolve_provider when the main model is auto[:filter]. The spec is
 # what gets persisted; the pick below is re-resolved at every launch.
@@ -418,6 +421,11 @@ include_ccs=false
 auto_launch=false
 auto_hooks=false
 prune=true
+
+[_statusline]
+line1=model effort style dir branch changes ahead
+line2=context tokens in out cached speed
+padding=0
 
 [claude]
 native=true
@@ -1273,6 +1281,9 @@ config_set_cmd() {
         *)
             info "Set [${section}] ${key} = ${value}" ;;
     esac
+    if [ "$section" = "_statusline" ] && [ -f "$STATUSLINE_SCRIPT" ]; then
+        printf '    Apply it with %sccs statusline on%s\n' "${C_BOLD}" "${C_RESET}"
+    fi
 }
 
 # Rewrite provider= and model= inside [_defaults] only — one awk pass, same
@@ -2142,6 +2153,7 @@ launch_resolved() {
             ANTHROPIC_DEFAULT_HAIKU_MODEL="$ACTIVE_HAIKU" \
             CLAUDE_CODE_SUBAGENT_MODEL="$ACTIVE_SONNET" \
             ANTHROPIC_SMALL_FAST_MODEL="$ACTIVE_HAIKU" \
+            CCS_PROVIDER="$ACTIVE_PROVIDER" \
             $ctx_env $out_env \
             ${NESTED_RETRIES:+"CLAUDE_CODE_MAX_RETRIES=$NESTED_RETRIES"} \
             $CAFFEINE_CMD claude "$@"
@@ -2165,6 +2177,7 @@ launch_resolved() {
             -u CLAUDE_CODE_MAX_CONTEXT_TOKENS \
             -u CLAUDE_CODE_MAX_OUTPUT_TOKENS \
             ANTHROPIC_API_KEY="$ACTIVE_API_KEY" \
+            CCS_PROVIDER="$ACTIVE_PROVIDER" \
             ${ACTIVE_MODEL:+"ANTHROPIC_MODEL=$ACTIVE_MODEL"} \
             ${NESTED_RETRIES:+"CLAUDE_CODE_MAX_RETRIES=$NESTED_RETRIES"} \
             $CAFFEINE_CMD claude "$@"
@@ -2193,6 +2206,7 @@ cmd_env() {
         printf 'unset ANTHROPIC_SMALL_FAST_MODEL 2>/dev/null || true\n'
         printf 'unset CLAUDE_CODE_MAX_CONTEXT_TOKENS 2>/dev/null || true\n'
         printf 'unset CLAUDE_CODE_MAX_OUTPUT_TOKENS 2>/dev/null || true\n'
+        printf 'unset CCS_PROVIDER 2>/dev/null || true\n'
         caffeine_env_note
         return
     fi
@@ -2242,6 +2256,8 @@ cmd_env() {
     else
         printf 'unset ANTHROPIC_MODEL 2>/dev/null || true\n'
     fi
+    # For the provider segment of `ccs statusline`: a name, never a key or a URL
+    printf 'export CCS_PROVIDER=%s\n' "$(sh_quote "$ACTIVE_PROVIDER")"
     caffeine_env_note
 }
 
@@ -2282,6 +2298,8 @@ ${C_BOLD}COMMANDS${C_RESET}
     notify on [terminal]        Desktop notifications when Claude needs you
     notify off|status|test      terminal: auto (default), ghostty, iterm2,
                                 kitty, wezterm, warp, macos, bell
+    statusline on|off           A light status line for Claude Code (see below)
+    statusline status|test      Its segments / a sample of it
     pack [list]                 Reversible settings packs, and which are on
     pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous, bypass
     pack status <pack>          Each setting of a pack, ok or not
@@ -2438,6 +2456,21 @@ ${C_BOLD}INSIDE AN AGENT (Claude Code, Codex, OpenCode)${C_RESET}
     CCS_NESTED=0 turns this off, CCS_NESTED=1 turns it on without a marker
     (scripts, CI). 'ccs status' and 'ccs relaunch status' keep showing your
     configured relaunch; caffeine and explicit 'ccs sync' are unchanged.
+
+${C_BOLD}STATUS LINE${C_RESET}
+    'ccs statusline on' sets statusLine in ~/.claude/settings.json to a small
+    script of its own; 'off' puts back the one you had. Needs jq. Choose the
+    segments in the config, then run 'on' again:
+
+        [_statusline]
+        line1=model effort style dir branch changes ahead
+        line2=context tokens in out cached speed
+        padding=0
+
+    Also: provider cost duration limits cache pr session worktree vim agent
+    fast. A segment without data is left out, and so is what does not fit.
+    in, out, cached and speed are of the whole session, main conversation
+    only; speed is output tokens per second of waiting for the answers.
 
 ${C_BOLD}PACKS${C_RESET}
     A pack is a named set of documented settings that ccs writes into
@@ -2720,7 +2753,7 @@ doctor_tools() {
     if command -v jq >/dev/null 2>&1; then
         doctor_ok "jq: $(command -v jq)"
     else
-        doctor_warn "jq not found — 'ccs notify' and settings.json handling in sync are unavailable"
+        doctor_warn "jq not found — 'ccs notify', 'ccs statusline' and settings.json handling in sync are unavailable"
     fi
     if have_git; then
         doctor_ok "git: $(command -v git)"
@@ -2866,6 +2899,26 @@ EOF
     else
         doctor_ok "$n ccs hook(s) in settings.json, scripts present"
     fi
+}
+
+doctor_statusline() {
+    local current
+    command -v jq >/dev/null 2>&1 && [ -r "$CLAUDE_SETTINGS" ] && jq empty "$CLAUDE_SETTINGS" 2>/dev/null || return 0
+    current=$(statusline_current)
+    case "$current" in
+        *"$STATUSLINE_MARKER"*)
+            if [ ! -x "$STATUSLINE_SCRIPT" ]; then
+                doctor_fail "the status line points to a missing script — run: ccs statusline on (or off)"
+            elif ! statusline_layout; then
+                doctor_warn "$SL_ERROR"
+            elif ! statusline_fresh; then
+                doctor_warn "the status line script is older than this ccs or your config — run: ccs statusline on"
+            else
+                doctor_ok "status line on"
+            fi ;;
+        *ccstatusline*|node\ *|*/node\ *|npx\ *|*/npx\ *|bunx\ *|*/bunx\ *|bun\ *|*/bun\ *)
+            doctor_ok "the status line starts a JavaScript runtime at every refresh — 'ccs statusline on' does without one" ;;
+    esac
 }
 
 doctor_packs() {
@@ -3020,6 +3073,7 @@ cmd_doctor() {
         doctor_fail "config: cannot be read — check the permissions of $(tilde "$CONFIG_FILE")"
     fi
     doctor_settings
+    doctor_statusline
     doctor_packs
     [ ! -r "$CONFIG_FILE" ] || doctor_sync
     printf '\n'
@@ -3069,6 +3123,9 @@ cmd_purge() {
         else
             notify_off
             settings_detach_hooks "$CCS_HOOK_MARKER" SessionStart SessionEnd PreToolUse
+            case "$(statusline_current)" in
+                *"$STATUSLINE_MARKER"*) ( statusline_off ) || warn "remove statusLine from $CLAUDE_SETTINGS manually" ;;
+            esac
         fi
     fi
     # Pack settings point at nothing ccs owns, so they keep working without it —
@@ -3430,6 +3487,577 @@ cmd_notify() {
         test)   notify_test ;;
         *)      die "Unknown notify subcommand '$sub'. Usage: ccs notify on|off|status|test" ;;
     esac
+}
+
+# --- Status line ---
+# `ccs statusline on` points statusLine at a script of its own, so that a
+# refresh never parses this file: Claude Code runs it at every message. The
+# segments come from [_statusline] and are written into the script, which is
+# why a change there needs another `on`.
+
+STATUSLINE_SEGMENTS="model effort style dir branch changes ahead context tokens in out cached speed provider cost duration limits cache pr session worktree vim agent fast"
+STATUSLINE_MARKER="/.claude-provider/hooks/statusline.sh"
+SL_LINE1="" SL_LINE2="" SL_PADDING="" SL_ERROR=""
+
+# Fill SL_* from the config. An absent key means the default, an empty one no
+# segment. Returns 1 with SL_ERROR set when the section cannot be used.
+statusline_layout() {
+    local name=""
+    parse_config || true
+    SL_LINE1="model effort style dir branch changes ahead"
+    SL_LINE2="context tokens in out cached speed"
+    if eval "[ -n \"\${$(cfg_var _statusline line1)+x}\" ]"; then SL_LINE1=$(get_cfg _statusline line1); fi
+    if eval "[ -n \"\${$(cfg_var _statusline line2)+x}\" ]"; then SL_LINE2=$(get_cfg _statusline line2); fi
+    SL_PADDING=$(get_cfg _statusline padding)
+    SL_PADDING=${SL_PADDING:-0}
+    case "$SL_LINE1$SL_LINE2" in
+        *[!a-z\ ]*)
+            SL_ERROR="[_statusline] takes segment names separated by spaces. Valid: $STATUSLINE_SEGMENTS"
+            return 1 ;;
+    esac
+    for name in $SL_LINE1 $SL_LINE2; do
+        case " $STATUSLINE_SEGMENTS " in
+            *" $name "*) ;;
+            *)
+                SL_ERROR="unknown segment '$name' in [_statusline]. Valid: $STATUSLINE_SEGMENTS"
+                return 1 ;;
+        esac
+    done
+    if [ -z "$name" ]; then
+        SL_ERROR="[_statusline] has no segment. Valid: $STATUSLINE_SEGMENTS"
+        return 1
+    fi
+    case "$SL_PADDING" in
+        [0-9]|[0-9][0-9]) ;;
+        *) SL_ERROR="[_statusline] padding must be a number of columns, got '$SL_PADDING'"; return 1 ;;
+    esac
+}
+
+# The command of settings.json, run by a shell
+statusline_command() {
+    case "$STATUSLINE_SCRIPT" in
+        *[!A-Za-z0-9_./-]*) sh_quote "$STATUSLINE_SCRIPT" ;;
+        *) printf '%s' "$STATUSLINE_SCRIPT" ;;
+    esac
+}
+
+# The command statusLine runs now, empty without one
+statusline_current() {
+    [ -f "$CLAUDE_SETTINGS" ] && command -v jq >/dev/null 2>&1 || return 0
+    jq -r '.statusLine?.command? // empty | strings' "$CLAUDE_SETTINGS" 2>/dev/null || true
+}
+
+# What was there before ccs: {"previous": …}, or {} when nothing was. It cannot
+# be read is not the same as nothing.
+statusline_previous() {
+    [ -e "$STATUSLINE_STATE_FILE" ] || { printf '{}\n'; return 0; }
+    jq -ce 'select(type == "object") | del(.ours)' "$STATUSLINE_STATE_FILE" 2>/dev/null
+}
+
+statusline_attach() {
+    # shellcheck disable=SC2016  # a jq program, not shell
+    settings_rewrite --argjson ours "$1" '.statusLine = ((.statusLine? | if type == "object"
+        and .command == $ours.command then del(.padding) else {} end) + $ours)'
+}
+
+statusline_on() {
+    local tmp cmd ours
+    require_jq
+    statusline_layout || die "$SL_ERROR"
+    settings_prepare
+    cmd=$(statusline_command)
+    # shellcheck disable=SC2016  # a jq program, not shell
+    ours=$(jq -nc --arg c "$cmd" --argjson p "$SL_PADDING" \
+        '{type: "command", command: $c} + (if $p > 0 then {padding: $p} else {} end)')
+    # Recorded first: from here on, off can give it back
+    tmp=$(mktemp) || die "could not create a temporary file — nothing was changed"
+    if [ "$(statusline_current)" = "$cmd" ]; then
+        statusline_previous > "$tmp" || printf '{}\n' > "$tmp"
+    else
+        jq 'if has("statusLine") then {previous: .statusLine} else {} end' "$CLAUDE_SETTINGS" > "$tmp"
+    fi
+    # shellcheck disable=SC2016  # a jq program, not shell
+    if ! jq --argjson ours "$ours" '. + {ours: $ours}' "$tmp" > "${tmp}.new" || [ ! -s "${tmp}.new" ]; then
+        rm -f "$tmp" "${tmp}.new"
+        die "could not record the current status line — nothing was changed"
+    fi
+    rm -f "$tmp"
+    replace_file "${tmp}.new" "$STATUSLINE_STATE_FILE"
+    # Renamed into place: a refresh may be reading the old one
+    mkdir -p "$HOOKS_DIR"
+    tmp="${STATUSLINE_SCRIPT}.$$"
+    { statusline_script > "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$STATUSLINE_SCRIPT"; } \
+        || { rm -f "$tmp"; die "could not write $STATUSLINE_SCRIPT — $CLAUDE_SETTINGS was left as it was"; }
+    statusline_attach "$ours"
+
+    info "Status line installed"
+    statusline_show_layout
+    statusline_disabled_check
+    printf '    Choose the segments: %sccs config set _statusline line1 "model dir branch"%s, then this command again\n' \
+        "${C_BOLD}" "${C_RESET}"
+    printf '    Try it: %sccs statusline test%s — revert: %sccs statusline off%s\n' \
+        "${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
+}
+
+statusline_off() {
+    local previous cmd current said="none was installed"
+    settings_readable
+    cmd=$(statusline_command)
+    if [ -f "$CLAUDE_SETTINGS" ] && grep -qF "$STATUSLINE_MARKER" "$CLAUDE_SETTINGS" 2>/dev/null; then
+        require_jq
+        jq empty "$CLAUDE_SETTINGS" 2>/dev/null \
+            || die "$CLAUDE_SETTINGS is not valid JSON — fix it before letting ccs write to it"
+    fi
+    current=$(statusline_current)
+    if [ "$current" = "$cmd" ]; then
+        previous=$(statusline_previous) \
+            || die "cannot read $STATUSLINE_STATE_FILE, which holds the status line you had before — nothing was changed"
+        # shellcheck disable=SC2016  # a jq program, not shell
+        settings_rewrite --argjson was "$previous" \
+            'if $was | has("previous") then .statusLine = $was.previous else del(.statusLine) end'
+        said="removed"
+        case "$previous" in *'"previous":'*) said="removed, the one you had before is back" ;; esac
+    elif [ -n "$current" ]; then
+        # Changed by somebody since: theirs, and it stays
+        said="the one in $(tilde "$CLAUDE_SETTINGS") is not from ccs, and was left alone"
+    fi
+    rm -f "$STATUSLINE_SCRIPT" "$STATUSLINE_STATE_FILE"
+    rm -rf "$STATUSLINE_DIR"
+    rmdir "$HOOKS_DIR" 2>/dev/null || true
+    info "Status line: $said"
+}
+
+statusline_show_layout() {
+    printf '    %sLine 1:%s %s\n' "${C_BOLD}" "${C_RESET}" "${SL_LINE1:-(none)}"
+    printf '    %sLine 2:%s %s\n' "${C_BOLD}" "${C_RESET}" "${SL_LINE2:-(none)}"
+}
+
+statusline_disabled_check() {
+    if [ "$(jq -r '.disableAllHooks?' "$CLAUDE_SETTINGS" 2>/dev/null)" = "true" ]; then
+        warn "disableAllHooks is true in $CLAUDE_SETTINGS — Claude Code shows no status line either"
+    fi
+}
+
+# Is the installed script what this ccs and this config would write?
+statusline_fresh() {
+    statusline_script | cmp -s - "$STATUSLINE_SCRIPT"
+}
+
+statusline_status() {
+    local current
+    if [ -f "$CLAUDE_SETTINGS" ]; then require_jq; fi
+    current=$(statusline_current)
+    if [ "$current" != "$(statusline_command)" ]; then
+        printf '  %sStatus line:%s off\n' "${C_BOLD}" "${C_RESET}"
+        [ -z "$current" ] || printf '    %s runs %s\n' "$(tilde "$CLAUDE_SETTINGS")" "$current"
+    elif [ ! -x "$STATUSLINE_SCRIPT" ]; then
+        printf '  %sStatus line:%s on, but its script is missing — run %sccs statusline on%s\n' \
+            "${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
+    else
+        printf '  %sStatus line:%s on\n' "${C_BOLD}" "${C_RESET}"
+        statusline_disabled_check
+    fi
+    if ! statusline_layout; then
+        warn "$SL_ERROR"
+        return 0
+    fi
+    statusline_show_layout
+    printf '    %sAvailable:%s %s\n' "${C_BOLD}" "${C_RESET}" "$STATUSLINE_SEGMENTS"
+    if [ -x "$STATUSLINE_SCRIPT" ] && ! statusline_fresh; then
+        warn "the installed script is older than this ccs or your config — run: ccs statusline on"
+    fi
+}
+
+# A sample session through the script, in the current directory
+statusline_test() {
+    local tmp script now
+    require_jq
+    statusline_layout || die "$SL_ERROR"
+    tmp=$(mktemp -d) || die "could not create a temporary folder"
+    # In a home of its own: the sample leaves nothing behind
+    mkdir -p "${tmp}/.claude-provider"
+    script="${tmp}/statusline.sh"
+    statusline_script > "$script"
+    now=$(date +%s)
+    cat > "${tmp}/transcript" <<'EOF'
+{"type":"user","timestamp":"2026-01-01T00:00:00.000Z"}
+{"type":"assistant","timestamp":"2026-01-01T00:00:12.000Z","message":{"id":"sample","usage":{"input_tokens":1250,"output_tokens":940,"cache_read_input_tokens":41200,"cache_creation_input_tokens":3100}}}
+EOF
+    # shellcheck disable=SC2016  # a jq program, not shell
+    jq -nc --arg dir "$PWD" --arg file "${tmp}/transcript" --argjson now "$now" '{
+        session_id: "sample", transcript_path: $file, cwd: $dir, session_name: "Sample session",
+        model: {id: "sample", display_name: "Sample model"}, effort: {level: "high"},
+        output_style: {name: "default"}, fast_mode: true, vim: {mode: "NORMAL"}, agent: {name: "reviewer"},
+        workspace: {current_dir: $dir}, worktree: {name: "sample"},
+        cost: {total_cost_usd: 1.24, total_duration_ms: 5040000},
+        context_window: {used_percentage: 23, current_usage: {input_tokens: 1250,
+            cache_read_input_tokens: 41200, cache_creation_input_tokens: 3100}},
+        prompt_cache: {hit_ratio: 0.91, warm: true}, pr: {number: 12, review_state: "approved"},
+        rate_limits: {five_hour: {used_percentage: 24, resets_at: ($now + 7500)},
+            seven_day: {used_percentage: 41, resets_at: ($now + 270000)}}}' \
+        | CCS_PROVIDER="${CCS_PROVIDER:-sample}" CCS_STATUSLINE_DIR="${tmp}/state" sh "$script"
+    rm -rf "$tmp"
+}
+
+cmd_statusline() {
+    local sub="${1:-status}"
+    case "$sub" in
+        on)     statusline_on ;;
+        off)    statusline_off ;;
+        status) statusline_status ;;
+        test)   statusline_test ;;
+        *)      die "Unknown statusline subcommand '$sub'. Usage: ccs statusline on|off|status|test" ;;
+    esac
+}
+
+# Out of a copy of settings.json about to be published: the script exists on
+# this machine only. What was there before ccs goes out in its place, so that a
+# status line of the user's own keeps travelling.
+statusline_strip() {
+    local file="$1" previous tmp
+    grep -qF "$STATUSLINE_MARKER" "$file" || return 0
+    previous=$(statusline_previous) || return 1
+    tmp=$(mktemp) || return 1
+    # shellcheck disable=SC2016  # a jq program, not shell
+    if jq --argjson was "$previous" --arg m "$STATUSLINE_MARKER" '
+        if (.statusLine | type) == "object" and (.statusLine.command | tostring
+            | contains($m)) then
+            if $was | has("previous") then .statusLine = $was.previous else del(.statusLine) end
+        else . end' "$file" > "$tmp" 2>/dev/null && cat "$tmp" > "$file"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Back after a restore, when statusLine is what statusline_strip publishes.
+# Anything else was chosen on another machine, or here since, and stays.
+statusline_reattach() {
+    local ours
+    [ -x "$STATUSLINE_SCRIPT" ] && [ -f "$STATUSLINE_STATE_FILE" ] || return 0
+    # shellcheck disable=SC2016  # a jq program, not shell
+    ours=$(jq -nc --slurpfile now "$CLAUDE_SETTINGS" --slurpfile was "$STATUSLINE_STATE_FILE" '
+        (if $now[0] | has("statusLine") then {previous: $now[0].statusLine} else {} end) as $now
+        | $was[0] | select(del(.ours) == $now) | .ours | objects' 2>/dev/null) || return 0
+    [ -z "$ours" ] || statusline_attach "$ours"
+}
+
+# The script. Its first lines are the layout, the rest is the same for all.
+statusline_script() {
+    printf '#!/bin/sh\n'
+    printf '# Generated by ccs (claude-code-switch) — do not edit, re-run: ccs statusline on\n'
+    printf 'CCS_LINE1="%s"\nCCS_LINE2="%s"\nCCS_PADDING=%s\n' "$SL_LINE1" "$SL_LINE2" "$SL_PADDING"
+    cat <<'HOOK'
+export CCS_LINE1 CCS_LINE2 CCS_PADDING
+# What it costs: sh, date, dd, awk, jq and mv, plus git every 5 seconds. The
+# transcript is never read twice: a small file per session keeps the position
+# and the sums. Nothing may reach stderr, and it always exits 0.
+exec 2>/dev/null
+export LC_ALL=C
+nl='
+'
+input=""
+while IFS= read -r line || [ -n "$line" ]; do input="$input$line"; done
+
+# field <name> — a top-level string, without a fork when it is written plainly.
+# Inside a string a quote is escaped, so the pattern only matches a real key.
+field() {
+    case "$input" in
+        *"\"$1\":\""*)
+            field=${input#*"\"$1\":\""}
+            field=${field%%\"*}
+            case "$field" in *\\*) ;; *) return ;; esac ;;
+        *"\"$1\""*) ;;
+        *) field=""; return ;;
+    esac
+    field=$(printf '%s\n' "$input" | jq -r ".$1 | strings")
+}
+wants() { case " $CCS_LINE1 $CCS_LINE2 " in *" $1 "*) return 0 ;; esac; return 1; }
+
+field session_id; session=$field
+field cwd; CCS_DIR=$field
+field transcript_path; CCS_TRANSCRIPT=$field
+export CCS_DIR CCS_TRANSCRIPT
+
+# The state: position in the transcript, sums, when and where git ran, what it said
+dir="${CCS_STATUSLINE_DIR:-${HOME:-}/.claude-provider/statusline}"
+state="" old="" pos="" sums="" ran="" git=""
+case "$session" in
+    ""|*[!A-Za-z0-9_-]*) ;;
+    *) state="$dir/$session" ;;
+esac
+if [ -n "$state" ] && [ -r "$state" ]; then
+    { IFS= read -r version; IFS= read -r pos; IFS= read -r sums; IFS= read -r ran; IFS= read -r git; } < "$state"
+    old="$version$nl$pos$nl$sums$nl$ran$nl$git"
+    [ "$version" = "ccs-statusline 1" ] || { pos=""; sums=""; ran=""; git=""; }
+fi
+
+# --- git: at most three short commands, no lock, no untracked files, no submodules ---
+if { wants branch || wants changes || wants ahead; } && [ -n "$CCS_DIR" ]; then
+    now=$(date +%s)
+    age=${ran%% *}
+    case "$age" in ""|*[!0-9]*) age=-1 ;; *) age=$((now - age)) ;; esac
+    if [ "${ran#* }" != "$CCS_DIR" ] || [ "$age" -lt 0 ] || [ "$age" -ge 5 ]; then
+        # The index is never written, which diff does whatever the first option
+        # says; nothing is fetched; a repository's own fsmonitor does not run
+        export GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
+        g() { git --no-optional-locks -C "$CCS_DIR" -c diff.autoRefreshIndex=false -c core.fsmonitor=false "$@"; }
+        ins=0 del=0 ahead=0 behind=0 branch=""
+        # Side by side: the slowest one is the wait
+        said=$(
+            { name=$(g symbolic-ref --short -q HEAD) || name=$(g rev-parse --short -q --verify HEAD)
+                [ -z "$name" ] || printf 'on %s\n' "$name"; } &
+            if wants changes; then g diff HEAD --shortstat --ignore-submodules=all & fi
+            if wants ahead; then g rev-list --left-right --count 'HEAD...@{upstream}' & fi
+            wait
+        )
+        set -f
+        IFS=$nl
+        for line in $said; do
+            case "$line" in
+                "on "*) branch=${line#on } ;;
+                *" changed"*)
+                    case "$line" in *" insertion"*) ins=${line%% insertion*}; ins=${ins##* } ;; esac
+                    case "$line" in *" deletion"*) del=${line%% deletion*}; del=${del##* } ;; esac ;;
+                *) ahead=${line%%[!0-9]*}; behind=${line##*[!0-9]} ;;
+            esac
+        done
+        unset IFS
+        set +f
+        git="$ins $del $ahead $behind $branch"
+        ran="$now $CCS_DIR"
+    fi
+    CCS_GIT=$git
+    export CCS_GIT
+fi
+
+if ! command -v jq >/dev/null; then
+    # Without jq there is no safe way to read the rest. ASCII only: what is
+    # printed comes from outside.
+    case "$input" in
+        *'"display_name":"'*) field=${input#*\"display_name\":\"}; field=${field%%\"*} ;;
+        *) field="" ;;
+    esac
+    branch=${CCS_GIT:-}
+    branch=${branch#* * * * }
+    for part in "${CCS_DIR##*/}" "$branch"; do
+        [ -z "$part" ] || field="${field:+$field | }$part"
+    done
+    [ -z "$field" ] || printf '%s\n' "$field" | tr -cd '\040-\176\n'
+    exit 0
+fi
+
+# --- Transcript: only what was added since, one megabyte at a time ---
+transcript() {
+    [ -n "$state" ] && [ -r "$CCS_TRANSCRIPT" ] || return 0
+    wants in || wants out || wants cached || wants speed || return 0
+    # Some bytes before the position tell whether it is still the same file
+    block=0
+    [ "${pos%% *}" -le 64 ] || block=$(((${pos%% *} - 64) / 4096))
+    # The control byte marks the end: what is before it has no newline yet
+    { dd if="$CCS_TRANSCRIPT" bs=4096 skip="$block" count=192; printf '\001\n'; } | CCS_POS=$pos CCS_BLOCK=$block awk '
+        # Enough of the end of a text to know it again, as a number
+        function mark(s,  i, c) {
+            for (i = length(s) > 40 ? length(s) - 39 : 1; i <= length(s); i++)
+                c = (c * 31 + index("0123456789abcdefghijklmnopqrstuvwxyz-:\"", substr(s, i, 1))) % 1000003
+            return c + 0
+        }
+        function stamp(  i) {
+            i = index(line, "\"timestamp\":\"")
+            if (i) print "u" substr(line, i + 13, 24)
+        }
+        # A cheap sieve: jq reads the lines that come out, and decides
+        function pick() {
+            if (substr(line, 1, 1) != "{" || index(line, "\"isSidechain\":true")) return
+            if (index(line, "\"type\":\"assistant\"")) { if (index(line, "\"usage\"")) print line }
+            else if (index(line, "\"type\":\"user\"") && !index(line, "\"type\":\"progress\"")) stamp()
+        }
+        # One line, or the start of one when whole is 0. at: where it begins.
+        # Lines before off are counted already. cut: off is inside a line too
+        # long to be a message, and the rest of it is skipped.
+        function take(whole,  end) {
+            end = at + length(line) + whole
+            if (!known) {
+                if (end < off) { at = end; return }
+                if (cut ? end - whole < off : !whole || end != off) lost = 1
+                else if (mark(cut ? substr(line, 1, off - at) : line) != seen) lost = 1
+                if (lost) return
+                known = 1
+                if (!cut) { at = end; return }
+            }
+            if (whole || cut) {
+                if (!whole) ;
+                else if (cut) { cut = 0; stamp() }
+                else pick()
+                off = end; seen = mark(line); moved = 1
+            }
+            at = end
+        }
+        function next_line() { return round > 1 ? (cmd | getline line) : (getline line) }
+        BEGIN {
+            split(ENVIRON["CCS_POS"], p, " ")
+            off = p[1] + 0; cut = p[2] + 0; seen = p[3] + 0; block = ENVIRON["CCS_BLOCK"] + 0
+            for (round = 1; ; round++) {
+                at = block * 4096; known = !off; lost = moved = 0
+                while (!lost && next_line() > 0) {
+                    if (substr(line, length(line)) != "\001") { take(1); continue }
+                    line = substr(line, 1, length(line) - 1)
+                    take(0)
+                    break
+                }
+                if (round > 1) close(cmd)
+                full = at - block * 4096 >= 786432
+                if (lost || !known) { print "r"; off = cut = seen = 0; full = 1 }
+                else if (full && !moved) { off = at; cut = 1; seen = mark(line) }
+                if (!full || round >= 14) break
+                block = off > 64 ? int((off - 64) / 4096) : 0
+                cmd = "dd if=\"$CCS_TRANSCRIPT\" bs=4096 count=192 skip=" block "; printf \"\\\\001\\\\n\""
+            }
+            printf "p%.0f %d %d %d\n", off, cut, seen, full
+        }'
+}
+
+# --- One jq: the sums, then the lines ---
+case "$pos $sums" in
+    *[!0-9\ ]*" {"*|0*|?????????????????????????*" {"*) pos="" ;;
+    [0-9]*" "[01]" "[0-9]*" {"*"}") ;;
+    *) pos="" ;;
+esac
+[ -n "$pos" ] || { pos="0 0 0"; sums="null"; }
+out=$({ printf '%s\n%s\n' "$input" "$sums"; transcript; } | CCS_POS=$pos jq -nrR '
+    def text: if type == "string"
+        then explode | map(select(. > 31 and (. < 127 or . > 159) and . != 65279
+            and (. < 8206 or . > 8303 or (. > 8207 and . < 8232) or (. > 8238 and . < 8294)))) | implode
+        else "" end;
+    def number: if type == "number" then . else 0 end;
+    def object: if type == "object" then . else {} end;
+    def seconds: ((.[0:19] + "Z") | fromdateiso8601) + ((.[20:23] | tonumber? // 0) / 1000);
+
+    # The sums of the session: s input, output and cached tokens; id and n the
+    # last message and its counts, written again on each of its lines; from and
+    # end when it was asked for and last written; t its part of the speed, T all
+    # of it: output tokens and seconds.
+    def message($m; $at):
+        ([$m.usage | .input_tokens, .output_tokens, .cache_read_input_tokens, .cache_creation_input_tokens | number]
+            | [.[0], .[1], .[2] + .[3]]) as $new
+        | (if .id == $m.id and .id != null then .
+           else .id = $m.id | .n = [0,0,0] | .t = [0,0] | .from = ([.u, .end | strings] | max) end)
+        | .n as $n | [range(3) | [$n[.], $new[.]] | max] as $new
+        | (try (($at | seconds) - (.from | seconds)) catch 0) as $took
+        | (if $took > 0 and $took < 3600 then [$new[1], $took] else [0,0] end) as $t
+        | .s = [range(3) as $i | (.s[$i] | number) + $new[$i] - $n[$i]]
+        | .t as $was | .T = [range(2) as $i | (.T[$i] | number) + $t[$i] - $was[$i]]
+        | .n = $new | .t = $t | .end = $at;
+    def count($line):
+        $line[0:1] as $c
+        | if $c == "u" then .u = $line[1:]
+          elif $c == "r" then {}
+          elif $c == "p" then .pos = $line[1:]
+          else ($line | fromjson? // null | object) as $l
+            | ($l.message | object) as $m
+            | if $l.type == "assistant" and $l.isSidechain != true and ($m.usage | type) == "object"
+                 and $m.model != "<synthetic>"
+              then message($m + {id: ($m.id // $l.requestId // $l.uuid)}; $l.timestamp)
+              else . end
+          end;
+
+    (input | fromjson? // null | object) as $in
+    | (input | fromjson? // null | object) as $old
+    | (try (reduce inputs as $l ($old; count($l))) catch {pos: "0 0 0 0"}) as $sum
+    | (($sum.pos // (env.CCS_POS + " 0")) | split(" ")) as $pos
+    | ($pos[3] == "1") as $behind
+
+    | def get(f): ($in | try f catch null);
+      def named($name): if . == "" then "" else $name + . end;
+      def decimal: (. * 10 + 0.5 | floor) / 10 | tostring;
+      def amount: if . < 1000 then tostring elif . < 999950 then (. / 1000 | decimal) + "k" else (. / 1000000 | decimal) + "M" end;
+      def lasts: (. / 60 | floor) as $m
+          | if $m < 60 then "\($m)m" elif $m < 1440 then "\($m / 60 | floor)h\($m % 60)m"
+            else "\($m / 1440 | floor)d\($m % 1440 / 60 | floor)h" end;
+      def percent: if type == "number" then "\(decimal)%" else "" end;
+      def limit($name): object | if (.used_percentage | type) != "number" then empty
+          else "\($name) \(.used_percentage | percent)"
+              + (if (.resets_at | type) == "number" and .resets_at > now then " (\(.resets_at - now | lasts))" else "" end) end;
+      def total($i; $name): ($sum.s[$i] | number) | if . > 0 then $name + amount else "" end;
+      (env.CCS_GIT // "" | split(" ")) as $git
+    | def segment:
+        if . == "model" then ["36", (get(.model.display_name) // get(.model.id) | text | named("Model: "))]
+        elif . == "effort" then ["95", (get(.effort.level) | text | named("Thinking: "))]
+        elif . == "style" then ["34", (get(.output_style.name) | text | named("Style: "))]
+        elif . == "dir" then ["32", ((get(.workspace.current_dir) // get(.cwd) | text) as $d | (env.HOME // "") as $h
+            | if $h != "" and $d == $h then "~" elif $h != "" and ($d | startswith($h + "/")) then "~" + $d[($h | length):] else $d end)]
+        elif . == "branch" then ["35", ($git[4:] | join(" ") | text | named("\u2387 "))]
+        elif . == "changes" then ["33", (if ($git[0] // "0") + ($git[1] // "0") == "00" then "" else "(+\($git[0]),-\($git[1]))" | text end)]
+        elif . == "ahead" then ["93", ([("\u2191", $git[2]), ("\u2193", $git[3])] | [[.[0], .[1]], [.[2], .[3]]]
+            | map(select((.[1] // "0") != "0") | add) | add // "" | text)]
+        elif . == "context" then ["32", (get(.context_window.used_percentage) | percent | named("Ctx: "))]
+        elif . == "tokens" then ["92", (get(.context_window) | object
+            | if (.current_usage | type) == "object" then .current_usage
+                  | (.input_tokens | number) + (.cache_creation_input_tokens | number) + (.cache_read_input_tokens | number)
+              elif has("current_usage") then 0 else .total_input_tokens | number end
+            | if . > 0 then "Tokens: " + amount else "" end)]
+        elif . == "in" then ["36", total(0; "In: ")]
+        elif . == "out" then ["96", total(1; "Out: ")]
+        elif . == "cached" then ["34", total(2; "Cached: ")]
+        elif . == "speed" then ["93", (if ($sum.T[1] | number) > 0 and $sum.T[0] > 0 then "Speed: \($sum.T[0] / $sum.T[1] | decimal) t/s" else "" end)]
+        elif . == "provider" then ["94", (env.CCS_PROVIDER | text | named("Provider: "))]
+        elif . == "cost" then ["33", (get(.cost.total_cost_usd) | if type == "number" then . * 100 + 0.5 | floor
+            | "$\(. / 100 | floor).\(. % 100 + 100 | tostring[1:])" else "" end)]
+        elif . == "duration" then ["36", (get(.cost.total_duration_ms) | if type == "number" then . / 1000 | lasts else "" end)]
+        elif . == "limits" then ["95", (get(.rate_limits) | object | [(.five_hour | limit("5h")), (.seven_day | limit("7d"))] | join(" "))]
+        elif . == "cache" then ["32", (get(.prompt_cache) | object
+            | if (.hit_ratio | type) == "number" then "Cache: \(.hit_ratio * 100 | percent)" + (if .warm == true then " warm" elif .warm == false then " cold" else "" end) else "" end)]
+        elif . == "pr" then ["94", (get(.pr) | object | if (.number | type) == "number"
+            then (if .kind == "mr" then "MR !" else "PR #" end) + "\(.number)" + (.review_state | text | gsub("_"; " ") | named(" ")) else "" end)]
+        elif . == "session" then ["37", (get(.session_name) | text)]
+        elif . == "worktree" then ["35", (get(.worktree.name) // get(.workspace.git_worktree) | text | named("Worktree: "))]
+        elif . == "vim" then ["92", (get(.vim.mode) | text)]
+        elif . == "agent" then ["96", (get(.agent.name) | text | named("Agent: "))]
+        elif . == "fast" then ["93", (if get(.fast_mode) == true then "Fast" else "" end)]
+        else ["37", ""] end;
+      # Two columns for what terminals draw wide, none for what joins the character before
+      def width: explode | map(if . < 768 then 1
+          elif . < 880 or . == 8205 or (. >= 65024 and . <= 65039) then 0
+          elif (. >= 4352 and . <= 4447) or (. >= 11904 and . <= 42191) or (. >= 44032 and . <= 55203)
+            or (. >= 63744 and . <= 64255) or (. >= 65072 and . <= 65135) or (. >= 65281 and . <= 65376)
+            or (. >= 127744 and . <= 129791) or (. >= 131072 and . <= 262141) then 2 else 1 end) | add // 0;
+      ((env.COLUMNS // "" | tonumber? // 0) as $c | if $c > 0 then $c - 4 - 2 * (env.CCS_PADDING | tonumber? // 0) else 1000000 end) as $room
+    | (env.NO_COLOR // "" | . == "") as $color
+    | [env.CCS_LINE1, env.CCS_LINE2 | split(" ") | map(select(. != ""))] as $lines
+    | ([$lines[][] | select(. == "in" or . == "out" or . == "cached" or . == "speed")] | .[0]) as $first
+    | def show: if $behind and (. == "in" or . == "out" or . == "cached" or . == "speed")
+          then ["36", (if . == $first then "Counting tokens" else "" end)] else segment end;
+      ($pos[0:3] | join(" ")), ($sum | del(.pos) | tojson),
+      ($lines[] | map(show | select(.[1] != ""))
+        # What does not fit goes whole, from the end
+        | reduce .[] as $s ({w: -3, l: []}; ($s[1] | width) as $w
+            | if .full or .w + 3 + $w > $room then .full = true else .w += 3 + $w | .l += [$s] end)
+        | .l | select(length > 0) | . as $l
+        | [range(length) as $i | $l[$i][1] + (if $i + 1 < ($l | length) then " | " else "" end)
+            | if $color then "\u001b[1;\($l[$i][0])m\(.)\u001b[0m" else . end] | add)
+')
+[ -n "$out" ] || exit 0
+pos=${out%%"$nl"*}
+out=${out#*"$nl"}
+case "$out" in
+    *"$nl"*) printf '%s\n' "${out#*"$nl"}" ;;
+esac
+out=${out%%"$nl"*}
+
+# Whole or not at all: a refresh can be killed, and two can overlap
+new="ccs-statusline 1$nl$pos$nl$out$nl$ran$nl$git"
+if [ -n "$state" ] && [ "$new" != "$old" ]; then
+    umask 077
+    if [ -z "$old" ]; then
+        mkdir -p "$dir"
+        # A new session: forget the ones not seen for a week
+        find "$dir" -type f -mtime +7 -exec rm -f {} +
+    fi
+    printf '%s\n' "$new" > "$state.$$" && mv -f "$state.$$" "$state"
+fi
+exit 0
+HOOK
 }
 
 # --- Packs ---
@@ -4676,6 +5304,7 @@ sync_strip_ccs_hooks() {
         return 1
     fi
     rm -f "$tmp"
+    statusline_strip "$file"
 }
 
 sync_reattach_ccs_hooks() {
@@ -4690,6 +5319,7 @@ sync_reattach_ccs_hooks() {
         settings_attach_hook SessionEnd "${HOOKS_DIR}/sync-push.sh"
     fi
     pack_reattach_hooks
+    statusline_reattach
     return 0
 }
 
@@ -6985,7 +7615,7 @@ cmd_version() {
 # command word, so `ccs --caffeine with <TAB>` works.
 # Every word main() dispatches on, aliases included — a test derives this list
 # from main()'s own case labels and fails when the two drift apart.
-CCS_COMMANDS="use list ls status st config cfg launch run with env models notify pack caffeine relaunch sync doctor reset purge help version completion"
+CCS_COMMANDS="use list ls status st config cfg launch run with env models notify statusline pack caffeine relaunch sync doctor reset purge help version completion"
 CCS_LAUNCH_FLAGS="--caffeine --caffeine=display --no-caffeine --relaunch --no-relaunch"
 CCS_SECTION_SED='s/^[[:space:]]*\[\([A-Za-z0-9][A-Za-z0-9_]*\)\].*$/\1/p'
 
@@ -7017,14 +7647,14 @@ _ccs() {
         config)
             case \$((COMP_CWORD - i)) in
                 1) COMPREPLY=(\$(compgen -W "get set" -- "\$cur")) ;;
-                2) COMPREPLY=(\$(compgen -W "_defaults _sync \$providers" -- "\$cur")) ;;
+                2) COMPREPLY=(\$(compgen -W "_defaults _sync _statusline \$providers" -- "\$cur")) ;;
             esac ;;
         models)
             case \$((COMP_CWORD - i)) in
                 1) COMPREPLY=(\$(compgen -W "refresh clear" -- "\$cur")) ;;
                 2) [[ \$prev == refresh ]] && COMPREPLY=(\$(compgen -W "\$providers" -- "\$cur")) ;;
             esac ;;
-        notify)     COMPREPLY=(\$(compgen -W "on off status test" -- "\$cur")) ;;
+        notify|statusline) COMPREPLY=(\$(compgen -W "on off status test" -- "\$cur")) ;;
         pack)
             case "\$prev" in
                 pack) COMPREPLY=(\$(compgen -W "list on off status" -- "\$cur")) ;;
@@ -7069,6 +7699,7 @@ _ccs() {
         'env:Print export statements for the current shell'
         'models:Show the context windows ccs will use'
         'notify:Desktop notifications when Claude needs you'
+        'statusline:A light status line for Claude Code'
         'pack:Reversible settings packs: privacy, no-trace, guard, quiet, autonomous, bypass'
         'caffeine:Keep the machine awake while claude runs'
         'relaunch:Wait out the usage limit, then claude --continue'
@@ -7103,14 +7734,14 @@ _ccs() {
         config)
             case \$(( CURRENT - i )) in
                 1) _values 'action' get set ;;
-                2) _describe 'section' providers && _values 'section' _defaults _sync ;;
+                2) _describe 'section' providers && _values 'section' _defaults _sync _statusline ;;
             esac ;;
         models)
             case \$(( CURRENT - i )) in
                 1) _values 'action' refresh clear ;;
                 2) [[ \${words[CURRENT-1]} == refresh ]] && _describe 'provider' providers ;;
             esac ;;
-        notify)     _values 'action' on off status test ;;
+        notify|statusline) _values 'action' on off status test ;;
         pack)
             case "\${words[CURRENT-1]}" in
                 pack) _values 'action' list on off status ;;
@@ -7222,6 +7853,9 @@ main() {
             ;;
         notify)
             cmd_notify "$@"
+            ;;
+        statusline)
+            cmd_statusline "$@"
             ;;
         pack)
             cmd_pack "$@"
