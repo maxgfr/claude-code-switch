@@ -603,6 +603,9 @@ config.
   gh-absent and gh-failing branches. Both `--dry-run` previews and the diverged/unreachable remote
   paths are covered the same way. ccs writes its own git identity into the working copy (`sync_git_identity`), which is
   what makes it pass on a CI runner with no global git config
+  - The random histories require every sync to succeed that nothing stands in the way of: they used to
+    log a failure and go on, and passed with a `ccs` whose every push and pull failed. When one fails,
+    the seed is in its name and the history below it. Do not widen `may_fail` to make a seed pass
   - `[sync: with ccs 1.17.2 on another machine]` takes that script from the git history and syncs with
     it in both directions, hence `fetch-depth: 0` in CI. A clone without it skips the section, CI fails
 

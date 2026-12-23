@@ -5156,13 +5156,16 @@ else
     done
 fi
 
-# -- Two invariants, on random histories --
+# -- What always holds, on random histories --
 # Nothing that git excludes at the time of a push reaches any commit of the
 # remote, and no file that was never on the remote is lost by a restore: it is in
-# ~/.claude or in a snapshot. Every file has one line of its own, so a file is
+# ~/.claude or in a snapshot. A sync that nothing stands in the way of succeeds:
+# a push then has published every new file, a pull has brought every file. Every file has one line of its own, so a file is
 # followed by content. Two machines, both kinds of storage, rules at every level,
 # pushes that are refused and restores that are killed. The history follows from
-# the seed: CCS_SYNC_SEEDS="7 8 9" sh test.sh tries others.
+# the seed: CCS_SYNC_SEEDS="7 8 9" sh test.sh tries others. The ones below run on
+# every push: 1 found an edit lost after a cut restore, 12 a folder with only
+# ignored files in it. A seed that finds something more belongs in the list.
 rnd() { SEED=$(((SEED * 1103515245 + 12345) % 2147483648)); RND=$((SEED / 65536 % $1)); }
 one_of() { rnd $#; shift "$RND"; ONE="$1"; }
 remote_lines() {
@@ -5170,6 +5173,22 @@ remote_lines() {
         | sed -n 's/^+\(line [0-9]*\)$/\1/p' | sort -u
 }
 # What git says about a machine, asked of a plain repository made of its files
+# excluded_paths — those of the remote that the rules of the last oracle exclude
+excluded_paths() {
+    head_paths | ( cd "$TEST_CONFIG_DIR/oracle" && tr '\n' '\0' | git check-ignore --no-index --stdin -z 2>/dev/null | tr '\0' '\n' ) || true
+}
+head_paths() { git -C "$TEST_CONFIG_DIR/remote.git" ls-tree -r -z --name-only HEAD 2>/dev/null | tr '\0' '\n' | sed 's/%2F/\//g; s/%25/%/g'; }
+# Files of the remote that a pull did not bring, whatever rules held before or after it
+not_pulled() {
+    head_paths | grep -vxF -f "$TEST_CONFIG_DIR/held" | while IFS= read -r p; do
+        case "$p" in .ccs-sync) continue ;; esac
+        blob="$p"
+        [ "$1" != gist ] || blob=$(printf '%s' "$p" | sed 's/%/%25/g; s#/#%2F#g')
+        # Rules are merged with the ones that were here
+        case "$p" in *.gitignore) [ -e "$C/$p" ] || printf '%s\n' "$p"; continue ;; esac
+        git -C "$TEST_CONFIG_DIR/remote.git" cat-file blob "HEAD:$blob" | cmp -s - "$C/$p" || printf '%s\n' "$p"
+    done
+}
 excluded_lines() {
     rm -rf "$TEST_CONFIG_DIR/oracle"
     mkdir "$TEST_CONFIG_DIR/oracle"
@@ -5179,7 +5198,8 @@ excluded_lines() {
         && git ls-files -o -i --exclude-standard -z | xargs -0 cat 2>/dev/null ) | grep '^line ' | sort -u
 }
 sync_random() {
-    local seed="$1" steps="$2" kind="$3" n=0 op f before log real_tar
+    local seed="$1" steps="$2" kind="$3" n=0 op f before log real_tar rc head name may_fail pushes_a=0 pushes_b=0 pulls_a=0 pulls_b=0
+    local seen_a=none seen_b=none seen synced_a="" synced_b="" synced behind_a="" behind_b="" behind
     SEED="$seed"
     sync_setup
     A="$TEST_CONFIG_DIR"; B="$TEST_CONFIG_DIR/b"
@@ -5204,11 +5224,18 @@ SHIM
         HOME="$M" "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
     done
     BAD=""
-    while [ "$n" -lt "$steps" ] && [ -z "$BAD" ]; do
+    # Whatever happened, the machines can always meet: the last steps are given
+    while [ "$n" -lt $((steps + 5)) ] && [ -z "$BAD" ]; do
         n=$((n + 1))
         one_of "$A" "$B"; M="$ONE"
         C="$M/.claude"
         one_of write write write write rule rule delete push push push pull pull additive auto refused killed status; op="$ONE"
+        case $((n - steps)) in
+            1) M="$A" op=pull ;; 2) M="$A" op=push ;;
+            3) M="$B" op=pull ;; 4) M="$B" op=push ;;
+            5) M="$A" op=pull ;;
+        esac
+        C="$M/.claude"
         case "$op" in
             write)
                 one_of skills/a skills/b skills/a/data commands; f="$ONE"
@@ -5226,7 +5253,10 @@ SHIM
             *)
                 f=""
                 before=$(remote_lines)
-                excluded_lines > "$TEST_CONFIG_DIR/excluded"
+                excluded_lines > "$TEST_CONFIG_DIR/excluded" || true
+                { excluded_paths; echo //none; } > "$TEST_CONFIG_DIR/held"
+                if [ "$M" = "$A" ]; then seen=$seen_a synced=$synced_a behind=$behind_a; else seen=$seen_b synced=$synced_b behind=$behind_b; fi
+                head=$(git -C "$TEST_CONFIG_DIR/remote.git" rev-parse -q --verify HEAD 2>/dev/null) || head=none
                 printf '%s\n' "$before" > "$TEST_CONFIG_DIR/before"
                 find "$C" -name .ccs-restore -prune -o -type f -exec cat {} + | grep '^line ' | sort -u \
                     | comm -23 - "$TEST_CONFIG_DIR/before" > "$TEST_CONFIG_DIR/only-here"
@@ -5242,12 +5272,14 @@ SHIM
                     auto)     set -- pull; export CCS_SYNC_BATCH=1 ;;
                     status)   set -- status ;;
                 esac
+                name="$op" rc=0
                 KILL_AT=0
                 if [ "$op" = killed ]; then rnd 14; KILL_AT=$((RND + 1)); op="$op at $KILL_AT"; fi
                 ( export HOME="$M" KILL_AT TAR_CALLS="$TEST_CONFIG_DIR/calls" REAL_TAR="$real_tar" \
                       PATH="$TEST_CONFIG_DIR/bin:$PATH"
                   # shellcheck disable=SC2016
-                  sh -c 'CCS_PID=$$; export CCS_PID; exec "$@"' sh "$CCS" sync "$@" ) > "$TEST_CONFIG_DIR/out" 2>&1 || op="$op (failed: $(tail -n 1 "$TEST_CONFIG_DIR/out" | cut -c1-90))"
+                  sh -c 'CCS_PID=$$; export CCS_PID; exec "$@"' sh "$CCS" sync "$@" ) > "$TEST_CONFIG_DIR/out" 2>&1 || {
+                    rc=$?; op="$op (failed: $(tail -n 1 "$TEST_CONFIG_DIR/out" | cut -c1-90))"; }
                 unset CCS_SYNC_BATCH
                 [ "$KILL_AT" -eq 0 ] || sleep 0.3    # what the killed ccs had started
                 rm -f "$TEST_CONFIG_DIR/remote.git/hooks/pre-receive"
@@ -5255,18 +5287,73 @@ SHIM
                 if [ -s "$TEST_CONFIG_DIR/leaked" ]; then BAD="published although git excludes it: $(cat "$TEST_CONFIG_DIR/leaked")"; fi
                 find "$C" "$M/.claude-provider/sync-backup" -type f -exec cat {} + 2>/dev/null | grep '^line ' | sort -u \
                     | comm -13 - "$TEST_CONFIG_DIR/only-here" > "$TEST_CONFIG_DIR/lost"
-                if [ -s "$TEST_CONFIG_DIR/lost" ]; then BAD="${BAD}lost: $(cat "$TEST_CONFIG_DIR/lost")"; fi ;;
+                if [ -s "$TEST_CONFIG_DIR/lost" ]; then BAD="${BAD}lost: $(cat "$TEST_CONFIG_DIR/lost")"; fi
+                # The only reasons for a sync to fail
+                may_fail=""
+                case "$name" in
+                    killed) may_fail=1 ;;
+                    refused) may_fail=1
+                        [ "$rc" -ne 0 ] || [ "$head" = "$(git -C "$TEST_CONFIG_DIR/remote.git" rev-parse HEAD 2>/dev/null)" ] || BAD="${BAD}a refused push arrived" ;;
+                    # The other machine published something this one has not seen
+                    push) [ "$head" = "$seen" ] || [ "$head" = none ] || may_fail=conflict ;;
+                    pull|additive) [ "$head" != none ] || may_fail="no ccs backup" ;;
+                    auto)
+                        if [ -z "$synced" ]; then may_fail="never synced"
+                        elif [ "$head" != "$seen" ]; then may_fail=1; fi ;;
+                esac
+                if [ "$rc" -ne 0 ]; then
+                    if [ -z "$may_fail" ] || { [ "$may_fail" != 1 ] && ! grep -q "$may_fail" "$TEST_CONFIG_DIR/out"; }; then
+                        BAD="${BAD}$name failed: $(tail -n 3 "$TEST_CONFIG_DIR/out")"
+                    fi
+                    # A commit that did not arrive is made again on top of a later pull
+                    behind=1
+                else
+                    case "$name" in
+                        push|auto)
+                            behind=""
+                            # A push that first finishes a cut restore brings rules back
+                            excluded_lines >> "$TEST_CONFIG_DIR/excluded" || true
+                            sort -u -o "$TEST_CONFIG_DIR/excluded" "$TEST_CONFIG_DIR/excluded"
+                            remote_lines | comm -13 - "$TEST_CONFIG_DIR/only-here" | comm -23 - "$TEST_CONFIG_DIR/excluded" > "$TEST_CONFIG_DIR/unpublished"
+                            if [ -s "$TEST_CONFIG_DIR/unpublished" ]; then BAD="${BAD}$name left out: $(cat "$TEST_CONFIG_DIR/unpublished")"; fi ;;
+                    esac
+                    case "$name" in
+                        pull)
+                            excluded_lines > /dev/null || true
+                            excluded_paths >> "$TEST_CONFIG_DIR/held"
+                            if [ -z "$behind" ]; then
+                                not_pulled "$kind" > "$TEST_CONFIG_DIR/missing"
+                                if [ -s "$TEST_CONFIG_DIR/missing" ]; then BAD="${BAD}not restored: $(cat "$TEST_CONFIG_DIR/missing")"; fi
+                            fi ;;
+                    esac
+                    case "$name" in push|pull|additive|auto|killed)
+                        synced=1
+                        seen=$(git -C "$TEST_CONFIG_DIR/remote.git" rev-parse HEAD 2>/dev/null) || seen=none ;;
+                    esac
+                    case "$name$M" in
+                        push"$A") pushes_a=$((pushes_a + 1)) ;; push"$B") pushes_b=$((pushes_b + 1)) ;;
+                        pull"$A") pulls_a=$((pulls_a + 1)) ;; pull"$B") pulls_b=$((pulls_b + 1)) ;;
+                    esac
+                fi
+                if [ "$M" = "$A" ]; then seen_a=$seen synced_a=$synced behind_a=$behind; else seen_b=$seen synced_b=$synced behind_b=$behind; fi ;;
         esac
         printf '%s %s %s %s\n' "$n" "$([ "$M" = "$A" ] && echo A || echo B)" "$op" "${f#"$TEST_CONFIG_DIR"/}" >> "$log"
     done
-    assert_eq "seed $seed ($kind): nothing excluded is published, nothing unsaved is lost" "" "$BAD"
-    if [ -n "$BAD" ]; then sed 's/^/    /' "$log"; fi
+    # Histories in which nothing works prove nothing
+    if [ -z "$BAD" ] && { [ "$pushes_a" -eq 0 ] || [ "$pushes_b" -eq 0 ] || [ "$pulls_a" -eq 0 ] || [ "$pulls_b" -eq 0 ]; }; then
+        BAD="pushes: $pushes_a and $pushes_b, pulls: $pulls_a and $pulls_b — each machine needs one of both"
+    fi
+    assert_eq "seed $seed ($kind): every sync works, nothing excluded is published, nothing unsaved is lost" "" "$BAD"
+    if [ -n "$BAD" ]; then
+        sed 's/^/    /' "$log"
+        printf '    To run this one again: CCS_SYNC_SEEDS=%s sh test.sh\n' "$seed"
+    fi
     export GIT_CONFIG_GLOBAL="$STUB_DIR/gitconfig"
     teardown
 }
 printf '\033[1m[sync: random histories]\033[0m\n'
-for seed in ${CCS_SYNC_SEEDS:-13}; do sync_random "$seed" 60 repo; done
-for seed in ${CCS_SYNC_SEEDS:-21}; do sync_random "$seed" 60 gist; done
+for seed in ${CCS_SYNC_SEEDS:-13 1 12}; do sync_random "$seed" 60 repo; done
+for seed in ${CCS_SYNC_SEEDS:-21 12}; do sync_random "$seed" 60 gist; done
 
 # -- Agent skill (npx skills add maxgfr/claude-code-switch) --
 printf '\033[1m[agent skill]\033[0m\n'
