@@ -140,6 +140,8 @@ COMMANDS
     notify on|off|status|test   Desktop notifications when Claude needs you
     statusline on|off           A light status line for Claude Code
     statusline status|test      Its segments / a sample of it
+    statusline segments [add|remove <segment>... | set 1|2 "<segments>"]
+                                What it shows, for example: add limits
     pack [list]                 Reversible settings packs, and which are on
     pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous, bypass
     pack status <pack>          Each setting of a pack, ok or not
@@ -568,6 +570,7 @@ make it:
 ccs statusline on       # statusLine in ~/.claude/settings.json runs a small sh script
 ccs statusline test     # Print a sample
 ccs statusline status   # On or off, and which segments
+ccs statusline segments add limits   # Show the 5-hour and 7-day limits too
 ccs statusline off      # Put back the status line you had, or none
 ```
 
@@ -576,8 +579,17 @@ Model: Opus 5.6 | Thinking: high | Style: default | ~/code/app | ⎇ main | (+42
 Ctx: 23% | Tokens: 45.6k | In: 1.3k | Out: 94.2k | Cached: 4.1M | Speed: 78.3 t/s
 ```
 
-**Requires [jq](https://jqlang.org)**, like `ccs notify`. Choose the segments of each line in the
-config, then run `ccs statusline on` again:
+**Requires [jq](https://jqlang.org)**, like `ccs notify`. Choose the segments of each line:
+
+```sh
+ccs statusline segments                            # The two lines, and every segment there is
+ccs statusline segments add limits cost            # At the end of the second line
+ccs statusline segments remove style
+ccs statusline segments set 1 "model dir branch"   # A whole line, in that order
+```
+
+This writes the config and updates the installed script; an open session shows it at its next
+refresh. After an edit of the config by hand, run `ccs statusline on` again:
 
 ```ini
 [_statusline]
@@ -597,7 +609,7 @@ padding=0
 | `speed` | Output tokens per second over the session, see below |
 | `provider` | The provider `ccs` launched with; nothing on the native login or when `claude` was started without ccs |
 | `cost` `duration` | Claude Code's estimate in dollars, and how long the session has been open |
-| `limits` | The 5-hour and 7-day limits, with the time until each resets |
+| `limits` | The 5-hour and 7-day limits, with the time until each resets: `5h 24% (2h4m) 7d 41% (3d2h)`. Claude Code gives them to Pro, Max and Ultra subscribers, after the first answer of a session |
 | `cache` | Prompt cache hit ratio, and whether the cache is warm |
 | `pr` `session` `worktree` `vim` `agent` `fast` | The open pull request and its review, the session name, the worktree, the vim mode, the agent, fast mode |
 

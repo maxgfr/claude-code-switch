@@ -2300,6 +2300,8 @@ ${C_BOLD}COMMANDS${C_RESET}
                                 kitty, wezterm, warp, macos, bell
     statusline on|off           A light status line for Claude Code (see below)
     statusline status|test      Its segments / a sample of it
+    statusline segments [add|remove <segment>... | set 1|2 "<segments>"]
+                                What it shows, for example: add limits
     pack [list]                 Reversible settings packs, and which are on
     pack on|off <pack>... | all privacy, no-trace, guard, quiet, autonomous, bypass
     pack status <pack>          Each setting of a pack, ok or not
@@ -2459,8 +2461,15 @@ ${C_BOLD}INSIDE AN AGENT (Claude Code, Codex, OpenCode)${C_RESET}
 
 ${C_BOLD}STATUS LINE${C_RESET}
     'ccs statusline on' sets statusLine in ~/.claude/settings.json to a small
-    script of its own; 'off' puts back the one you had. Needs jq. Choose the
-    segments in the config, then run 'on' again:
+    script of its own; 'off' puts back the one you had. Needs jq.
+    'ccs statusline segments' lists the segments and changes them:
+
+        ccs statusline segments add limits      At the end of the second line
+        ccs statusline segments remove style
+        ccs statusline segments set 1 "model dir branch"
+
+    That writes the config and updates the script. After an edit of the
+    config by hand, run 'ccs statusline on' again:
 
         [_statusline]
         line1=model effort style dir branch changes ahead
@@ -3593,8 +3602,7 @@ statusline_on() {
     info "Status line installed"
     statusline_show_layout
     statusline_disabled_check
-    printf '    Choose the segments: %sccs config set _statusline line1 "model dir branch"%s, then this command again\n' \
-        "${C_BOLD}" "${C_RESET}"
+    printf '    Choose the segments: %sccs statusline segments%s\n' "${C_BOLD}" "${C_RESET}"
     printf '    Try it: %sccs statusline test%s — revert: %sccs statusline off%s\n' \
         "${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
 }
@@ -3699,14 +3707,113 @@ EOF
     rm -rf "$tmp"
 }
 
+# One line per segment of $STATUSLINE_SEGMENTS
+statusline_about() {
+    cat <<'EOF'
+model The model
+effort Its reasoning effort
+style The output style
+dir The working directory
+branch The git branch, or the commit
+changes Lines added and removed since the last commit
+ahead Commits ahead of and behind the upstream
+context How full the context is
+tokens Tokens in the context now
+in Input tokens of the session, not cached
+out Output tokens of the session
+cached Cache reads and writes of the session
+speed Output tokens per second
+provider The provider ccs launched with
+cost Claude Code's estimate in dollars
+duration How long the session has been open
+limits 5-hour and 7-day limits, and when each resets (subscriptions)
+cache Prompt cache hit ratio, warm or not
+pr The open pull request and its review
+session The session name
+worktree The worktree
+vim The vim mode
+agent The agent
+fast Fast mode
+EOF
+}
+
+# `ccs statusline segments`: the layout, and what puts a segment in or out of
+# it. The config and the installed script change together.
+statusline_segments() {
+    local usage="Usage: ccs statusline segments [list | add <segment>... | remove <segment>... | set 1|2 \"<segments>\"]"
+    local action="${1:-list}" line="" name kept="" about mark
+    [ $# -eq 0 ] || shift
+    case "$action" in
+        list) [ $# -eq 0 ] || die "$usage" ;;
+        add|remove) [ $# -ge 1 ] || die "$usage" ;;
+        set)
+            case "${1:-}" in 1|2) line="$1"; shift ;; *) die "$usage" ;; esac
+            [ $# -ge 1 ] || die "$usage"
+            # Quoted or not, it is the same list
+            # shellcheck disable=SC2048,SC2086
+            set -- $*
+            ;;
+        *) die "$usage" ;;
+    esac
+    for name in "$@"; do
+        case " $STATUSLINE_SEGMENTS " in
+            *" $name "*) ;;
+            *) die "unknown segment '$name'. Valid: $STATUSLINE_SEGMENTS" ;;
+        esac
+    done
+    # A line that is being replaced may be the broken one
+    statusline_layout || [ "$action" = "set" ] || die "$SL_ERROR"
+    case "$action" in
+        add)
+            for name in "$@"; do
+                case " $SL_LINE1 $SL_LINE2 " in *" $name "*) ;; *) SL_LINE2="${SL_LINE2:+$SL_LINE2 }$name" ;; esac
+            done
+            ;;
+        remove)
+            for line in SL_LINE1 SL_LINE2; do
+                kept=""
+                for name in $(eval "printf '%s' \"\$$line\""); do
+                    case " $* " in *" $name "*) ;; *) kept="${kept:+$kept }$name" ;; esac
+                done
+                eval "$line=\"\$kept\""
+            done
+            ;;
+        set) eval "SL_LINE$line=\"\$*\"" ;;
+    esac
+    if [ "$action" != "list" ]; then
+        [ -n "$SL_LINE1$SL_LINE2" ] || die "that would leave no segment. To remove the status line: ccs statusline off"
+        config_set _statusline line1 "$SL_LINE1"
+        config_set _statusline line2 "$SL_LINE2"
+        if [ "$(statusline_current)" = "$(statusline_command)" ]; then
+            statusline_on > /dev/null
+            info "Status line updated"
+        else
+            info "Saved. Turn the status line on with: ccs statusline on"
+        fi
+        statusline_layout || die "$SL_ERROR"
+        statusline_show_layout
+        return
+    fi
+    statusline_show_layout
+    printf '\n'
+    statusline_about | while read -r name about; do
+        mark=" "
+        case " $SL_LINE1 " in *" $name "*) mark=1 ;; esac
+        case " $SL_LINE2 " in *" $name "*) mark=2 ;; esac
+        printf '  %s%s%s %-9s %s\n' "$C_GREEN" "$mark" "$C_RESET" "$name" "$about"
+    done
+    printf '\n    %sccs statusline segments add limits%s, or remove, or set 1 "model dir branch"\n' "$C_BOLD" "$C_RESET"
+}
+
 cmd_statusline() {
     local sub="${1:-status}"
     case "$sub" in
+        segments) shift; statusline_segments "$@" ;;
         on)     statusline_on ;;
         off)    statusline_off ;;
         status) statusline_status ;;
         test)   statusline_test ;;
-        *)      die "Unknown statusline subcommand '$sub'. Usage: ccs statusline on|off|status|test" ;;
+        *)      die "Unknown statusline subcommand '$sub'. Usage: ccs statusline on|off|status|test|segments" ;;
     esac
 }
 
@@ -7654,7 +7761,13 @@ _ccs() {
                 1) COMPREPLY=(\$(compgen -W "refresh clear" -- "\$cur")) ;;
                 2) [[ \$prev == refresh ]] && COMPREPLY=(\$(compgen -W "\$providers" -- "\$cur")) ;;
             esac ;;
-        notify|statusline) COMPREPLY=(\$(compgen -W "on off status test" -- "\$cur")) ;;
+        notify) COMPREPLY=(\$(compgen -W "on off status test" -- "\$cur")) ;;
+        statusline)
+            case "\${COMP_WORDS[i + 1]}:\$((COMP_CWORD - i))" in
+                *:1)        COMPREPLY=(\$(compgen -W "on off status test segments" -- "\$cur")) ;;
+                segments:2) COMPREPLY=(\$(compgen -W "list add remove set" -- "\$cur")) ;;
+                segments:*) COMPREPLY=(\$(compgen -W "${STATUSLINE_SEGMENTS}" -- "\$cur")) ;;
+            esac ;;
         pack)
             case "\$prev" in
                 pack) COMPREPLY=(\$(compgen -W "list on off status" -- "\$cur")) ;;
@@ -7741,7 +7854,13 @@ _ccs() {
                 1) _values 'action' refresh clear ;;
                 2) [[ \${words[CURRENT-1]} == refresh ]] && _describe 'provider' providers ;;
             esac ;;
-        notify|statusline) _values 'action' on off status test ;;
+        notify) _values 'action' on off status test ;;
+        statusline)
+            case "\${words[i + 1]}:\$(( CURRENT - i ))" in
+                *:1)        _values 'action' on off status test segments ;;
+                segments:2) _values 'action' list add remove set ;;
+                segments:*) _values 'segment' ${STATUSLINE_SEGMENTS} ;;
+            esac ;;
         pack)
             case "\${words[CURRENT-1]}" in
                 pack) _values 'action' list on off status ;;

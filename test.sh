@@ -733,6 +733,9 @@ assert_contains "config completes get/set" "set" "$(comp 2 ccs config s)"
 assert_contains "config set completes sections, reserved ones included" "_defaults" "$(comp 3 ccs config set _)"
 assert_contains "[_statusline] too" "_statusline" "$(comp 3 ccs config set _)"
 assert_contains "statusline completes its subcommands" "status" "$(comp 2 ccs statusline s)"
+assert_contains "statusline segments completes its actions" "remove" "$(comp 3 ccs statusline segments re)"
+assert_contains "and the segments" "limits" "$(comp 4 ccs statusline segments add li)"
+assert_eq "statusline test takes nothing" "" "$(comp 3 ccs statusline test li)"
 assert_contains "sync completes its subcommands" "push" "$(comp 2 ccs sync pu)"
 assert_contains "models completes refresh" "refresh" "$(comp 2 ccs models r)"
 assert_contains "models refresh completes providers" "mine_x" "$(comp 3 ccs models refresh mi)"
@@ -1712,6 +1715,46 @@ assert_eq "a new session clears those of last week" "recent
 s1" "$(ls "$SL_DIR")"
 "$CCS" reset >/dev/null 2>&1
 assert_eq "reset keeps the status line" "$SL" "$(jq -r .statusLine.command "$SETTINGS")"
+sl_end
+
+printf '\033[1m[statusline: choosing the segments]\033[0m\n'
+sl_setup
+LIMITS='{"rate_limits":{"five_hour":{"used_percentage":24},"seven_day":{"used_percentage":41}}}'
+assert_not_contains "limits are off by default" "5h" "$(sl "$LIMITS")"
+out=$("$CCS" statusline segments 2>&1)
+assert_contains "the list says where a segment is" "1 model" "$out"
+assert_contains "and which ones are left" "  limits" "$out"
+assert_eq "every segment is explained, once" \
+    "$(sed -n 's/^STATUSLINE_SEGMENTS="\(.*\)"$/\1/p' "$CCS" | tr ' ' '\n')" \
+    "$(printf '%s\n' "$out" | sed -n 's/^  [ 12] \([a-z]*\)  *[A-Z5].*/\1/p')"
+out=$("$CCS" statusline segments add limits model 2>&1)
+assert_eq "add: at the end of the second line" "context tokens in out cached speed limits" "$("$CCS" config get _statusline line2)"
+assert_eq "one that is there already stays where it is" "model effort style dir branch changes ahead" "$("$CCS" config get _statusline line1)"
+assert_contains "the installed line shows it at once" "5h 24% 7d 41%" "$(sl "$LIMITS")"
+assert_contains "said so" "updated" "$out"
+assert_not_contains "status has nothing left to apply" "older" "$("$CCS" statusline status 2>&1)"
+"$CCS" statusline segments remove limits style tokens >/dev/null 2>&1
+assert_eq "remove: from the first line" "model effort dir branch changes ahead" "$("$CCS" config get _statusline line1)"
+assert_eq "remove: from the second one" "context in out cached speed" "$("$CCS" config get _statusline line2)"
+"$CCS" statusline segments set 2 "limits context" >/dev/null 2>&1
+assert_eq "set: a whole line" "limits context" "$("$CCS" config get _statusline line2)"
+"$CCS" statusline segments set 1 dir model >/dev/null 2>&1
+assert_eq "set: quotes or not" "dir model" "$("$CCS" config get _statusline line1)"
+before=$(cat "$SL" "$TEST_CONFIG_DIR/.claude-provider/config")
+for c in "add bogus" "add limits bogus" "remove bogus" "set 3 model" "set model" "set 1 bogus" "set 1 *" "add" "remove" "set 1" "nope" "list x" "remove dir model limits context"; do
+    # shellcheck disable=SC2086  # words, on purpose
+    assert_exit "refused: $c" "1" "$CCS" statusline segments $c
+done
+assert_eq "and none of them changed anything" "$before" "$(cat "$SL" "$TEST_CONFIG_DIR/.claude-provider/config")"
+set_key _statusline line1 "model bogus"
+assert_exit "a config that is wrong is not built upon" "1" "$CCS" statusline segments add cost
+assert_exit "set repairs it" "0" "$CCS" statusline segments set 1 "model"
+"$CCS" statusline segments set 1 "" >/dev/null 2>&1
+assert_eq "set to nothing: one line is left" "limits context" "$("$CCS" config get _statusline line1)$("$CCS" config get _statusline line2)"
+printf '{"statusLine":{"type":"command","command":"mine.sh"}}\n' > "$SETTINGS"
+out=$("$CCS" statusline segments add cost 2>&1)
+assert_eq "somebody else's status line is not replaced" "mine.sh" "$(jq -r .statusLine.command "$SETTINGS")"
+assert_contains "it says how to turn ours on" "ccs statusline on" "$out"
 sl_end
 
 printf '\033[1m[statusline: doctor]\033[0m\n'

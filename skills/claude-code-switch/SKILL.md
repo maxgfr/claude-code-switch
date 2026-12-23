@@ -172,9 +172,9 @@ The default scope excludes transcripts and history. Review the dry run and inclu
 ## Status line
 
 `ccs statusline on` replaces the user's `statusLine` with a light one of ccs's
-own (needs jq); `off` puts theirs back. Segments: `ccs statusline status` lists
-them, `ccs config set _statusline line1 "model dir branch"` chooses, and `on`
-again applies. Use it when a Node status line such as ccstatusline costs memory.
+own (needs jq); `off` puts theirs back. `ccs statusline segments` lists what it
+can show; `ccs statusline segments add limits` (5-hour and 7-day limits),
+`remove <segment>` and `set 1 "model dir branch"` change it at once. Use it when a Node status line such as ccstatusline costs memory.
 
 ## Long runs
 

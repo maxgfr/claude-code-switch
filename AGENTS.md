@@ -729,7 +729,10 @@ config.
   the hooks: `statusline_strip` publishes what `off` would leave, so a status line of the user's own
   keeps travelling; `statusline_reattach` puts ours back only when the restore left exactly that —
   anything else was chosen elsewhere and stays
-- Adding a segment: `$STATUSLINE_SEGMENTS`, a branch of `segment` in the jq program, the table of
+- **`statusline segments add|remove|set`** changes `[_statusline]` and, when our line is the one
+  installed, runs `statusline_on` again, so that config and script cannot drift. Names are checked
+  before anything is written; `set` also repairs a line the config had wrong
+- Adding a segment: `$STATUSLINE_SEGMENTS`, `statusline_about`, a branch of `segment` in the jq program, the table of
   the README, `cmd_help()`. No single quote inside the jq and awk programs, comments included
 - `test.sh`: `sl` renders an input, and `sl_end` fails a section if anything reached stderr
 
