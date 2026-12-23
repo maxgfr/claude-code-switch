@@ -15,7 +15,7 @@ Inspired by [foreveryh/claude-code-switch](https://github.com/foreveryh/claude-c
   variant per tier for that endpoint, so a new generation needs no config edit
 - **Right-sized context window**: detects each model's real window so auto-compact stops assuming 200k
 - **Config backup & sync**: push `~/.claude` to a gist or private repo, restore it on any machine
-- **Settings packs**: `ccs pack on privacy no-trace guard` — no telemetry, no Claude attribution in anything you publish, secrets and force pushes out of reach in `bypassPermissions`; `ccs pack off` puts back exactly what was there
+- **Settings packs**: `ccs pack on privacy no-trace guard` — no telemetry, no Claude attribution in anything you publish, secrets and force pushes out of reach in `bypassPermissions`; `ccs pack off all` puts back exactly what was there
 - **Light status line**: `ccs statusline on` — model, git, context and session tokens, without Node and under 10 MB a process; `off` puts back the one you had
 - **Memory of your sessions**: `ccs ram` — what every open Claude Code session and its child processes hold, and what the machine has left; it only looks
 - **Find what a crash cut off**: `ccs resume` — the sessions that never got to close, with the folder, your last message and the command that reopens each; `ccs resume 1` does it
