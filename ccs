@@ -4370,7 +4370,7 @@ sync_unread() {
     done <<EOF
 $SYNC_UNCOPIED
 EOF
-    [ "$rc" -ne 0 ] || ignored=$(SYNC_BEHIND_LINKS=1; sync_ignored "$copy") || rc=1
+    [ "$rc" -ne 0 ] || ignored=$(SYNC_BEHIND_LINKS=1 sync_ignored "$copy") || rc=1
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         rm -f "${copy}/${p}"
@@ -5621,6 +5621,7 @@ sync_keep_only() {
 sync_overlay() {
     local tree index
     index=$(mktemp -d) || return 1
+    # shellcheck disable=SC2030  # for these commands only
     tree=$( export GIT_INDEX_FILE="${index}/index"
         sync_git read-tree "$1" && printf '%s\n' "$SYNC_MERGES" | tr '\n' '\0' \
             | sync_git update-index -z --index-info && sync_git write-tree ) || tree=""
@@ -5652,7 +5653,7 @@ sync_remember_leftovers() {
     list=$(mktemp) && index=$(mktemp -d) || return 0
     SYNC_HERE=""
     if sync_compare "$list" "$was" && [ -n "$SYNC_HERE" ]; then
-        # shellcheck disable=SC2030  # for these commands only
+        # shellcheck disable=SC2030,SC2031  # for these commands only
         tree=$( export GIT_INDEX_FILE="${index}/index"
             sync_git read-tree --empty && sync_tree_list "$SYNC_HERE" | CCS_MERGES="$SYNC_MERGES" CCS_SINCE="$SYNC_SINCE" LC_ALL=C awk '
                 BEGIN {
