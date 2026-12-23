@@ -46,7 +46,7 @@ thing. It now checks validity first and says what the user has to clean up by ha
 - **Sync state**: `~/.claude-provider/sync/` (git working copy), `sync-backup/<timestamp>/`
   (pre-restore snapshots), `sync-state` (last sync epoch + commit). All survive `reset`, all
   removed by `purge`
-- **No language runtimes**: no python, no node. Four CLI dependencies, none fatal: `jq` (notify, statusline, ram,
+- **No language runtimes**: no python, no node. Four CLI dependencies, none fatal: `jq` (notify, statusline, ram, resume,
   and settings.json handling in sync), `llm-models` (context windows), `git` (sync), `gh` (only
   `sync init --gist-new` / `--repo-new`). All degrade gracefully at runtime so a manual `curl`
   install still works
@@ -182,7 +182,7 @@ skills/claude-code-switch/SKILL.md
 
 ## Commands
 
-`ccs use|list|status|config|launch|with|env|models|notify|statusline|pack|caffeine|relaunch|ram|sync|doctor|reset|purge|help|version|completion`
+`ccs use|list|status|config|launch|with|env|models|notify|statusline|pack|caffeine|relaunch|ram|resume|sync|doctor|reset|purge|help|version|completion`
 
 Four short aliases are dispatched too — `ls`, `st`, `cfg`, `run` — and they are part of
 `$CCS_COMMANDS`, both completion heredocs and `cmd_help()`. They existed undocumented in all
@@ -750,6 +750,33 @@ config.
 - A process named `claude` without a file is listed too, unless a `claude` is above it. Children are
   summed up to the nearest listed process, so a nested session is counted once
 - `CCS_MEMINFO` stands in for `/proc/meminfo` in the suite, `ps` and `sysctl` are stubs
+
+## Sessions that were cut off (`ccs resume`)
+
+- **Never a guess.** `resume_scan` gives `running`, `ended`, `interrupted` or `unknown` with a `why`;
+  a case that was not checked against the real program is `unknown`. What was observed with Claude
+  Code 2.1.300 and 2.1.357: every exit it handles (`/exit`, Ctrl-C twice, SIGTERM, SIGHUP, the end
+  of a `-p` run, `/clear` for the session it leaves) appends `cost-state` after the last message;
+  SIGKILL cannot. 2.1.200 has no such line, hence `SESSIONS_SINCE`. The line can go away as it came: above
+  `SESSIONS_CHECKED`, its absence means something only when a closed session of that version or a
+  later one, same entrypoint, is among the transcripts read. The next `claude` to start
+  deletes the session files of dead processes, so the file alone is not enough
+- `cost-state` after a turn that is still open (last message: a prompt, a tool result, or an
+  answer that called a tool) is listed too: a shutdown sends SIGTERM. Idle, it cannot be told from a
+  closed terminal, and is not listed. `[Request interrupted by user]` closes a turn
+- Entrypoints other than `cli` and `sdk-cli`, and sessions with a folder in `~/.claude/jobs`
+  (background, `claude agents` manages them), are `unknown` unless their process is known to be gone
+- **Transcripts are never read whole**: `resume_tails` runs one `tail -c` for all, `grep` keeps the
+  few line types that matter, `jq` parses those. 64 KB, then 4 MB for the ones without a message.
+  400 sessions, one of 210 MB: 1.3 s, no process above 10 MB
+- **Sub-agents** (`resume_agents`): `finished` in `agent-*.meta.json` when there is one, else the last
+  message of the agent. A notice (`<task-id>` with a `<status>`) or a tool result in the session
+  later than that message means an earlier run left it behind. When the part of the transcript that
+  was read starts after the agent stopped, or the agent was started by another agent, nothing proves
+  it: `subagents_exact` is false and the text says `at least`
+- The folder is the `cwd` that gives the name of the project directory: a session changes folder
+- `resume-list` holds the ids behind the numbers last shown (mode 600), so that `ccs resume 2` opens
+  what the user read, not what is second by now. It goes through `cmd_launch`
 
 ## Packs (`ccs pack`)
 

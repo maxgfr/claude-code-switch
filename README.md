@@ -18,6 +18,7 @@ Inspired by [foreveryh/claude-code-switch](https://github.com/foreveryh/claude-c
 - **Settings packs**: `ccs pack on privacy no-trace guard` — no telemetry, no Claude attribution in anything you publish, secrets and force pushes out of reach in `bypassPermissions`; `ccs pack off` puts back exactly what was there
 - **Light status line**: `ccs statusline on` — model, git, context and session tokens, without Node and under 10 MB a process; `off` puts back the one you had
 - **Memory of your sessions**: `ccs ram` — what every open Claude Code session and its child processes hold, and what the machine has left; it only looks
+- **Find what a crash cut off**: `ccs resume` — the sessions that never got to close, with the folder, your last message and the command that reopens each; `ccs resume 1` does it
 - **Keep awake**: `ccs caffeine on` stops the machine sleeping mid-session, for exactly as long as claude runs
 - **Agent-friendly**: run from inside Claude Code, Codex or OpenCode, `ccs with <provider> -p …` fails fast on a 429, never waits hours for a usage reset and skips the launch sync — see [Using ccs from an agent](#using-ccs-from-an-agent-claude-code-codex-opencode)
 - **Tiny footprint**: pure POSIX sh — no python, no node; `jq`, `llm-models`, `git` and `gh` are all optional, and each feature degrades instead of breaking when one is missing
@@ -36,7 +37,7 @@ brew install maxgfr/tap/claude-code-switch
 ```
 
 That also installs [`llm-models`](https://github.com/maxgfr/llm-models) (context-window sizing) and
-`jq` (notifications, status line, `ccs ram`).
+`jq` (notifications, status line, `ccs ram`, `ccs resume`).
 
 ### Manual
 
@@ -149,6 +150,9 @@ COMMANDS
     caffeine on|off|status      Keep the machine awake while claude runs
     relaunch on|off|status      Wait out the usage limit, then claude --continue
     ram [--json]                What each open Claude Code session weighs, read-only
+    resume [--all] [--days <n>] [--json]
+                                Sessions that a crash, a kill or a reboot cut off
+    resume <n|session id>       Open one of them, in its folder
     sync <subcommand>           Back up ~/.claude to a gist or repo
     doctor                      Check the install: claude, tools, config, hooks
     reset                       Back to plain claude: forget what 'use' chose
@@ -674,6 +678,58 @@ ccs ram --json   # The same in bytes and seconds, with the session ids
 
 Requires [jq](https://jqlang.org), and `ps` as macOS and procps have it. macOS and Linux.
 
+## Sessions that were cut off
+
+After a crash, find what was running and pick it up again:
+
+```sh
+ccs resume                # The last 7 days, newest first
+ccs resume 1              # Open the first one, in its folder
+ccs resume 1 --model opus # What follows goes to claude
+ccs resume --days 30      # Look further back
+ccs resume --all          # With the `claude -p` runs, and no limit of 20
+ccs resume --json         # For a script
+```
+
+```
+   1  2026-12-23 14:02 (2h ago)  ~/code/shop
+      Cut off in the middle of a turn, with 2 sub-agents at work
+      "Fix the total of the cart when a coupon is applied twice"
+      cd /home/me/code/shop && claude --resume 0f8e2c1a-5b7d-4a53-9c1e-2d6f7a8b9c0d
+
+   2  2026-12-23 13:47 (2h ago)  ~/code/api
+      Cut off between two turns
+      "Now write the migration"
+      cd /home/me/code/api && claude --resume 7c3d9e40-1f2a-4b6c-8d5e-9a0b1c2d3e4f
+
+  4 claude -p runs left out: ccs resume --all
+  Open one: ccs resume <n>
+```
+
+`ccs resume <n>` launches through ccs, so with the active provider; the number is the one the last
+`ccs resume` showed, whatever ended since. The printed command is plain `claude`.
+
+How a session ended is read from what Claude Code writes, checked with its versions 2.1.300 and
+2.1.357:
+
+| What the files say | Shown as |
+|--------------------|----------|
+| Its process is running | Not listed |
+| The transcript ends on the line Claude Code writes on its way out: `/exit`, Ctrl-C, terminal closed, SIGTERM | Not listed |
+| The same, but Claude had not finished its turn | Closed in the middle of a turn |
+| No such line, or the session file of a process that is gone | Cut off |
+| Claude Code older than 2.1.300, or newer than 2.1.357 while no other session shows that it still writes that line, a session opened by another program (editor extension, desktop app) or in the background, a folder shared with a container | Unknown, with the reason |
+
+- **An orderly shutdown looks like closing the terminal.** A restart from the menu lets Claude Code
+  end properly: a session that was waiting for you is then not listed, only one at work is.
+- A sub-agent is counted when its own transcript stops halfway and nothing later says how it ended.
+  When a transcript is too long to be sure of all of them, the line says `at least`.
+- Only the end of each transcript is read: 64 KB, up to 4 MB when there is no message in it.
+- These files are not a documented format, and a later Claude Code can change them. The picker of
+  `claude --resume` lists sessions however they ended.
+
+Requires [jq](https://jqlang.org).
+
 ## Packs
 
 A pack is a named set of documented Claude Code settings that ccs writes into
@@ -1186,7 +1242,7 @@ back to plain `claude` (keys stay in the config), or `ccs purge` to remove all c
 
 Everything ccs owns lives in `~/.claude-provider/`: `config`, `active`, `models-cache`,
 `hooks/` (notify, status line, sync, packs), `statusline-state.json` (the status line you had before) and
-`statusline/` (its position in the transcript of recent sessions), `packs-state.json`, `sync/` (the git working copy) and `sync-backup/` (the snapshots taken
+`statusline/` (its position in the transcript of recent sessions), `resume-list` (the session ids `ccs resume` last numbered), `packs-state.json`, `sync/` (the git working copy) and `sync-backup/` (the snapshots taken
 before a restore). `ccs reset` clears `active` and the default that `ccs use` saved with it (one you set by hand to another provider stays); `ccs purge` removes the lot.
 
 ## Contributing

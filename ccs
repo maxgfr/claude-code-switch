@@ -2311,6 +2311,9 @@ ${C_BOLD}COMMANDS${C_RESET}
     caffeine on|off|status      Keep the machine awake while claude runs
     relaunch on|off|status      Wait out the usage limit, then claude --continue
     ram [--json]                What each open Claude Code session weighs, read-only
+    resume [--all] [--days <n>] [--json]
+                                Sessions that a crash, a kill or a reboot cut off
+    resume <n|session id>       Open one of them, in its folder
     sync <subcommand>           Back up ~/.claude to a gist or repo (see below)
     doctor                      Check the install: claude, tools, config, hooks
     reset                       Back to plain claude: forget what 'use' chose
@@ -2491,6 +2494,16 @@ ${C_BOLD}MEMORY OF THE SESSIONS${C_RESET}
     the free memory and swap of the machine. It only reads: nothing is ever
     stopped. Below 15% of free memory it says so: warn_free= in [_ram] changes
     that, 0 turns it off. Needs jq.
+
+${C_BOLD}SESSIONS THAT WERE CUT OFF${C_RESET}
+    'ccs resume' lists the Claude Code sessions of the last 7 days that a kill,
+    a crash or a power cut ended, or that closed in the middle of a turn,
+    newest first, with the command that reopens each. 'ccs resume 2' opens the
+    second one in its folder, with the active provider; what follows goes to
+    claude. --all adds the 'claude -p' runs and lifts the limit of 20,
+    --days <n> looks further back. A session is "unknown" when its files do
+    not settle it: older than Claude Code ${SESSIONS_SINCE}, opened by another
+    program, or in the background. Needs jq.
 
 ${C_BOLD}PACKS${C_RESET}
     A pack is a named set of documented settings that ccs writes into
@@ -7909,6 +7922,303 @@ ram_table() {
         (if .low_memory then "  " + $warn + "Free memory is low: \(.machine.free_percent)%, below \(.warn_free_percent)% ([_ram] warn_free)" + $reset else empty end)'
 }
 
+# --- Sessions that were cut off: ccs resume ---
+# The end of projects/*/<id>.jsonl, the transcript, says how a session ended:
+# every exit Claude Code gets to handle (/exit, Ctrl-C, SIGTERM, terminal
+# closed) appends a cost-state line, which a kill, a crash or a power cut cannot.
+# Checked with the versions 2.1.300 and 2.1.357; 2.1.200 had no such line. Not a
+# documented format, hence "unknown" for everything that was not checked.
+SESSIONS_SINCE="2.1.300"
+SESSIONS_CHECKED="2.1.357"                    # a later one counts once a session was seen to close
+RESUME_LIST_FILE="${CONFIG_DIR}/resume-list"  # the ids behind the numbers last shown
+RESUME_TAIL=65536                             # bytes read at the end of a transcript
+RESUME_TAIL_MAX=4194304                       # the same, when no message was in there
+
+# <bytes>, paths on stdin: the end of each transcript through jq, one JSON
+# record a file. Only the lines with one of these types are parsed: some are
+# megabytes. One tail for all of them, with /dev/null so that there are always
+# several and it names each.
+resume_tails() {
+    tr '\n' '\0' | xargs -0 tail -c "$1" /dev/null 2>/dev/null \
+        | LC_ALL=C grep -aE '^==> /.* <==$|"type":"(user|assistant|last-prompt|cost-state)"' \
+        | jq -Rnc '
+        def text: if type == "string" then . elif type == "array" then map(select(.type? == "text") | .text? // "") | join(" ") else "" end;
+        # Where the conversation stands after this line: Claude has work left
+        # (open), it is the turn of the user (done), or neither is sure (other)
+        def stand: (.message.content) as $c | ($c | text) as $t
+            | if .type == "assistant" then
+                (.message.stop_reason as $r | if $r == "tool_use" then "open" elif $r == null then "other" else "done" end)
+            elif $t | startswith("[Request interrupted by user") then "done"
+            elif .isCompactSummary == true or ($t | startswith("<command-") or startswith("<local-command") or startswith("<bash-")) then "other"
+            else "open" end;
+        def asked: if .type == "last-prompt" then .lastPrompt // "" | tostring
+            elif .type == "user" and .isMeta != true and .isCompactSummary != true then .message.content | text else "" end
+            | select(. != "" and (startswith("<") or startswith("[Request interrupted") | not));
+        foreach (inputs, null) as $l ({now: null};
+            if $l == null or ($l | startswith("==> ") and endswith(" <==")) then
+                .done = .now | .now = (if $l == null then null else {file: $l[4:-4], n: 0, cwds: []} end)
+            elif .now == null then .
+            else .done = null
+                | ($l | fromjson? // null) as $o
+                | if ($o | type) != "object" or ($o.isSidechain == true and (.now.file | contains("/subagents/") | not)) then . else
+                    .now.n += 1
+                    | if $o.type == "cost-state" then .now.cost = .now.n
+                    elif ($o.type == "user" or $o.type == "assistant") and $o.isMeta != true and ($o.message | type) == "object" then
+                        .now.said = .now.n | .now.stand = ($o | stand) | .now.at = $o.timestamp
+                        | .now.version = $o.version | .now.entrypoint = $o.entrypoint
+                        | (if $o.cwd == null then . else .now.cwds = (.now.cwds - [$o.cwd] + [$o.cwd]) end)
+                    else . end
+                    | (first($o | asked) // null) as $p | if $p == null then . else .now.prompt = $p[0:400] end
+                end
+            end;
+            .done | select(. != null and .file != "/dev/null") | del(.n))' 2>/dev/null || true
+}
+
+# Paths on stdin → a JSON array, newest first, each with its status: running,
+# ended, interrupted or unknown, and why. Never a guess: what no file settles
+# is unknown.
+resume_scan() {
+    local records missing open f job jobs=""
+    records=$(resume_tails "$RESUME_TAIL")
+    # No message in there: a long tail of output. Once more, further back. A
+    # small file without one is a session where nothing was said.
+    missing=$(printf '%s\n' "$records" | jq -r 'select(.said == null) | .file' | while IFS= read -r f; do
+        [ "$(($(wc -c < "$f")))" -le "$RESUME_TAIL" ] || printf '%s\n' "$f"
+    done)
+    records=$(printf '%s\n' "$records" | jq -c 'select(.said != null)')
+    if [ -n "$missing" ]; then
+        records="$records
+$(printf '%s\n' "$missing" | resume_tails "$RESUME_TAIL_MAX")"
+    fi
+    for job in "$CLAUDE_DIR"/jobs/*/; do
+        [ -d "$job" ] || continue
+        job=${job%/}
+        jobs="$jobs ${job##*/}"
+    done
+    open=$(sessions_snapshot | jq -Rnc "$SESSIONS_JQ"'machine | .open') || die "could not read the list of processes"
+    # The open sessions first: a list can outgrow what an argument may hold
+    printf '%s\n' "$open" "$records" | jq -sc --arg jobs "$jobs" --arg since "$SESSIONS_SINCE" --arg checked "$SESSIONS_CHECKED" '
+        def version: . // "0" | tostring | split(".") | map(tonumber? // 0);
+        def closed: .cost != null and .cost > (.said // 0);
+        ($jobs | split(" ")) as $jobs | .[0] as $open | .[1:]
+        | map(select(closed) | {entrypoint, version: (.version | version)}) as $seen
+        | map((.file | split("/")) as $path
+            | ($path[-1] | rtrimstr(".jsonl")) as $id
+            | ([$open[] | select(.sessionId == $id)] | sort_by(.alive == true) | last) as $o
+            # The folder it was started in, whatever it changed to since
+            | (first(.cwds[] | select(gsub("[^a-zA-Z0-9]"; "-") == $path[-2])) // $o.cwd // .cwds[-1]) as $cwd
+            | closed as $closed | (.version | version) as $v | .entrypoint as $from
+            | {session_id: $id, folder: $cwd, last_activity: .at, prompt, version, entrypoint,
+               mid_turn: (.stand == "open"), transcript: .file, pid: null}
+            + (if $o.alive == true then {status: "running", pid: $o.pid, why: "open in process \($o.pid)"}
+                elif .said == null then {status: "unknown", why: "no message near the end of its transcript"}
+                elif $closed and .stand == "open" then {status: "interrupted", why: "closed in the middle of a turn"}
+                elif $closed then {status: "ended", why: "closed normally"}
+                elif $o != null and $o.alive == null then {status: "unknown", why: "may be open on another machine or in a container"}
+                elif $o != null then {status: "interrupted", why: "its process is gone"}
+                elif ($jobs | index($id[0:8])) != null then {status: "unknown", why: "background session, see: claude agents"}
+                elif (.entrypoint != "cli" and .entrypoint != "sdk-cli") then {status: "unknown", why: "opened by \(.entrypoint // "another program")"}
+                elif $v < ($since | version) then {status: "unknown", why: "Claude Code \(.version // "?") may leave no trace of its exit"}
+                elif $v > ($checked | version) and all($seen[]; .entrypoint != $from or .version < $v) then
+                    {status: "unknown", why: "no session of Claude Code \(.version) was seen to close yet"}
+                else {status: "interrupted", why: "never closed"} end))
+        | sort_by(.last_activity // "") | reverse'
+}
+
+# <transcript> → {"subagents": <how many the end of the session cut off>,
+# "subagents_exact": <whether there can be more>}
+resume_agents() {
+    local main="$1" dir="${1%.jsonl}/subagents" done_ones f name size left first=true
+    if [ ! -d "$dir" ]; then printf '{"subagents":0,"subagents_exact":true}\n'; return; fi
+    done_ones=$(find "$dir" -name 'agent-*.meta.json' -type f -exec grep -lE '"finished": *true' {} + 2>/dev/null || true)
+    left=$(mktemp) || die "could not create a temporary file"
+    size=$(($(wc -c < "$main")))
+    [ "$size" -le "$RESUME_TAIL_MAX" ] || first=false
+    {
+        # What the session heard of them since: a notice or a result later than
+        # the last line of an agent means that a later run settled it
+        tail -c "$RESUME_TAIL_MAX" "$main" | LC_ALL=C grep -a '"timestamp":"' | jq -Rnc --argjson whole "$first" '
+            reduce inputs as $l ({first: (if $whole then "" else null end), seen: {}};
+                if .first != null and ($l | test("<task-id>|\"tool_result\"") | not) then .
+                else ($l | fromjson? // null) as $o
+                    | if ($o | type) != "object" or $o.timestamp == null then . else
+                        .first = (.first // $o.timestamp)
+                        | reduce (($l | select(contains("<status>")) | scan("<task-id>([^<]+)")[0]),
+                            ($o | select(.toolUseResult.status? != "async_launched")
+                                | .message?.content? | arrays | .[] | .tool_use_id? // empty)) as $id (.; .seen[$id] = $o.timestamp)
+                    end
+                end)'
+        find "$dir" -name 'agent-*.jsonl' -type f | while IFS= read -r f; do
+            case "$done_ones" in *"${f%.jsonl}.meta.json"*) continue ;; esac
+            printf '%s\n' "$f"
+        done > "$left"
+        while IFS= read -r f; do
+            name=${f##*/agent-}
+            printf '{"agent":"%s","meta":' "${name%.jsonl}"
+            { cat "${f%.jsonl}.meta.json" 2>/dev/null || printf 'null'; } | tr -d '\n'
+            printf '}\n'
+        done < "$left"
+        resume_tails 262144 < "$left"
+        rm -f "$left"
+    } | jq -Rnc '
+        [inputs | fromjson? // empty] as $all
+        | ($all | map(select(.seen)) | first // {first: null, seen: {}}) as $main
+        | ($all | map(select(.agent) | {key: .agent, value: (.meta // {})}) | from_entries) as $meta
+        | [$all[] | select(.file)
+            | (.file | split("/agent-") | last | rtrimstr(".jsonl")) as $id | (.at // "") as $at
+            | if .said == null or .stand == "other" then "unsure" elif .stand == "done" then empty
+                elif [$main.seen[$id], $main.seen[$meta[$id].toolUseId // "-"]] | map(. // "") | max > $at then empty else
+                    if $main.first == null or $at < $main.first or ($meta[$id].spawnDepth // 1) > 1 then "unsure" else "cut" end
+                end]
+        | {subagents: map(select(. == "cut")) | length, subagents_exact: (index("unsure") == null)}'
+}
+
+# <all> <limit>, paths on stdin → what `ccs resume` shows, as JSON
+resume_list() {
+    local all="$1" limit="$2" list file agents kept
+    list=$(resume_scan) || return 1
+    kept=$(printf '%s\n' "$list" | jq -c --arg all "$all" --argjson limit "$limit" '
+        map(select(.status == "interrupted" or .status == "unknown")) as $cut
+        | ($cut | map(select($all != "" or .entrypoint == null or (.entrypoint | startswith("sdk") | not)))) as $mine
+        | {sessions: (if $all != "" then $mine else $mine[:$limit] end), more: 0,
+           headless: (($cut | length) - ($mine | length))}
+        | .more = ($mine | length) - (.sessions | length)')
+    agents=$(printf '%s\n' "$kept" | jq -r '.sessions[].transcript' \
+        | while IFS= read -r file; do resume_agents "$file"; done)
+    printf '%s\n' "$kept" "$agents" | jq -sc '.[0] as $all | .[1:] as $agents
+        | $all | .sessions |= [to_entries[] | {n: (.key + 1)} + .value + ($agents[.key] // {})]'
+}
+
+# The transcript of a session id, empty without one
+resume_file() {
+    local f
+    for f in "$CLAUDE_DIR"/projects/*/"$1".jsonl; do
+        if [ -f "$f" ]; then printf '%s' "$f"; return; fi
+    done
+}
+
+# A folder as it can be typed: quoted only when it has to be
+resume_quote() {
+    case "$1" in
+        *[!A-Za-z0-9_./-]*) sh_quote "$1" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+resume_show() {
+    local days="$1" list="$2" now n id status at folder mid agents exact why prompt when
+    now=$(date +%s)
+    if [ "$(printf '%s\n' "$list" | jq '.sessions | length')" -eq 0 ]; then
+        printf '  No session was cut off in the last %s days\n' "$days"
+    fi
+    printf '%s\n' "$list" | jq -r '.sessions[] | [.n, .session_id, .status,
+            (.last_activity // "" | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601? // 0), (.folder // "?"), .mid_turn, .subagents,
+            .subagents_exact, .why, (.prompt // "" | gsub("[[:cntrl:][:space:]]+"; " ") | if length > 72 then .[:72] + "…" else . end)]
+            | map(tostring | gsub("[[:cntrl:]]"; "?") | if . == "" then "-" else . end) | join("\u001f")' \
+        | while IFS=$(printf '\037') read -r n id status at folder mid agents exact why prompt; do
+        when="date unknown"
+        if [ "$at" -gt 0 ]; then
+            when="$(date_at "$at" '%Y-%m-%d %H:%M') ($(resume_ago $((now - at))))"
+        fi
+        case "$status:$why:$mid" in
+            unknown:*) why="Unknown: $why" ;;
+            *:closed*) why="Closed in the middle of a turn" ;;
+            *:true)    why="Cut off in the middle of a turn" ;;
+            *)         why="Cut off between two turns" ;;
+        esac
+        case "$agents:$exact" in
+            0:*)    ;;
+            1:true) why="$why, with 1 sub-agent at work" ;;
+            *:true) why="$why, with $agents sub-agents at work" ;;
+            *)      why="$why, with at least $agents sub-agent(s) at work" ;;
+        esac
+        printf '  %s%2s%s  %s  %s%s%s\n' "$C_BOLD" "$n" "$C_RESET" "$when" "$C_CYAN" "$(tilde "$folder")" "$C_RESET"
+        printf '      %s\n' "$why"
+        [ "$prompt" = "-" ] || printf '      "%s"\n' "$prompt"
+        printf '      %scd %s && claude --resume %s%s\n\n' "$C_DIM" "$(resume_quote "$folder")" "$id" "$C_RESET"
+    done
+    printf '%s\n' "$list" | jq -r '
+        (if .more > 0 then "  \(.more) more, older: ccs resume --all" else empty end),
+        (if .headless > 0 then "  \(.headless) claude -p run\(if .headless > 1 then "s" else "" end) left out: ccs resume --all" else empty end)'
+    if [ "$(printf '%s\n' "$list" | jq '.sessions | length')" -gt 0 ]; then
+        printf '  Open one: %sccs resume <n>%s\n' "$C_BOLD" "$C_RESET"
+    fi
+}
+
+resume_ago() {
+    if [ "$1" -ge 86400 ]; then
+        printf '%dd ago' $(($1 / 86400))
+    elif [ "$1" -ge 3600 ]; then
+        printf '%dh ago' $(($1 / 3600))
+    else
+        printf '%dm ago' $((($1 > 0 ? $1 : 0) / 60))
+    fi
+}
+
+# `ccs resume <n|id> [claude args...]`: through the active provider, like `ccs`
+resume_open() {
+    local want="$1" id="" file one status folder
+    shift
+    case "$want" in
+        *-*) id="$want" ;;
+        *)
+            [ -s "$RESUME_LIST_FILE" ] || die "Run 'ccs resume' first: the number is the one it shows"
+            if is_uint "$want" && [ "${#want}" -le 4 ] && [ "$want" -gt 0 ]; then
+                id=$(sed -n "${want}p" "$RESUME_LIST_FILE")
+            fi
+            [ -n "$id" ] || die "No session $want in the last list. Run: ccs resume"
+            ;;
+    esac
+    file=$(resume_file "$id")
+    [ -n "$file" ] || die "No session $id in $(tilde "$CLAUDE_DIR")/projects"
+    one=$(printf '%s\n' "$file" | resume_scan) || exit 1
+    status=$(printf '%s\n' "$one" | jq -r '.[0].status // "unknown"')
+    folder=$(printf '%s\n' "$one" | jq -r '.[0].folder // ""')
+    if [ "$status" = "running" ]; then
+        die "session $id is $(printf '%s\n' "$one" | jq -r '.[0].why'): it was not cut off"
+    fi
+    if [ -z "$folder" ] || ! cd "$folder" 2>/dev/null; then
+        die "the folder of session $id is gone: ${folder:-unknown}. From another one: claude --resume $id"
+    fi
+    note "Resuming $id in $(tilde "$folder")"
+    cmd_launch --resume "$id" "$@"
+}
+
+cmd_resume() {
+    local json="" all="" days=7 list usage="Usage: ccs resume [--all] [--days <n>] [--json] | ccs resume <n|session id> [claude args...]"
+    require_jq
+    case "${1:-}" in
+        ""|-*) ;;
+        *[!0-9a-fA-F-]*) die "$usage" ;;
+        *) resume_open "$@"; return ;;
+    esac
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1 ;;
+            --all)  all=1 ;;
+            --days)
+                if ! is_uint "${2:-}" || [ "${#2}" -gt 4 ] || [ "$2" -eq 0 ]; then die "$usage"; fi
+                days=$2
+                shift
+                ;;
+            *) die "$usage" ;;
+        esac
+        shift
+    done
+    list=""
+    if [ -d "${CLAUDE_DIR}/projects" ]; then
+        list=$(find "${CLAUDE_DIR}/projects/" -mindepth 2 -maxdepth 2 -name '*-*-*-*-*.jsonl' -type f -mtime "-$days")
+    fi
+    list=$(printf '%s\n' "$list" | sed '/^$/d' | resume_list "$all" 20) || exit 1
+    if [ -n "$json" ]; then
+        printf '%s\n' "$list" | jq '.sessions |= map(del(.transcript) + {command: "claude --resume \(.session_id)"})'
+        return
+    fi
+    # What `ccs resume <n>` opens, whatever happens in between
+    ( umask 077; printf '%s\n' "$list" | jq -r '.sessions[].session_id' > "$RESUME_LIST_FILE" )
+    resume_show "$days" "$list"
+}
+
 cmd_version() {
     printf 'ccs %s\n' "$VERSION"
 }
@@ -7922,7 +8232,7 @@ cmd_version() {
 # command word, so `ccs --caffeine with <TAB>` works.
 # Every word main() dispatches on, aliases included — a test derives this list
 # from main()'s own case labels and fails when the two drift apart.
-CCS_COMMANDS="use list ls status st config cfg launch run with env models notify statusline pack caffeine relaunch ram sync doctor reset purge help version completion"
+CCS_COMMANDS="use list ls status st config cfg launch run with env models notify statusline pack caffeine relaunch ram resume sync doctor reset purge help version completion"
 CCS_LAUNCH_FLAGS="--caffeine --caffeine=display --no-caffeine --relaunch --no-relaunch"
 CCS_SECTION_SED='s/^[[:space:]]*\[\([A-Za-z0-9][A-Za-z0-9_]*\)\].*$/\1/p'
 
@@ -7979,6 +8289,7 @@ _ccs() {
                 on)       COMPREPLY=(\$(compgen -W "system display" -- "\$cur")) ;;
             esac ;;
         ram)        COMPREPLY=(\$(compgen -W "--json" -- "\$cur")) ;;
+        resume)     COMPREPLY=(\$(compgen -W "--all --days --json" -- "\$cur")) ;;
         relaunch)   COMPREPLY=(\$(compgen -W "on off status" -- "\$cur")) ;;
         sync)
             case "\$prev" in
@@ -8018,6 +8329,7 @@ _ccs() {
         'caffeine:Keep the machine awake while claude runs'
         'relaunch:Wait out the usage limit, then claude --continue'
         'ram:What each open session weighs'
+        'resume:Sessions that were cut off, and open one'
         'sync:Back up ~/.claude to a gist or repo'
         'doctor:Check the install'
         'reset:Clear the active provider'
@@ -8074,6 +8386,7 @@ _ccs() {
                 on)       _values 'mode' system display ;;
             esac ;;
         ram)        _values 'flag' --json ;;
+        resume)     _values 'flag' --all --days --json ;;
         relaunch)   _values 'action' on off status ;;
         sync)
             case "\${words[CURRENT-1]}" in
@@ -8202,6 +8515,9 @@ main() {
             ;;
         ram)
             cmd_ram "$@"
+            ;;
+        resume)
+            cmd_resume "$@"
             ;;
         completion)
             cmd_completion "$@"

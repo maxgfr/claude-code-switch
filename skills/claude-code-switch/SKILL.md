@@ -183,6 +183,14 @@ their child processes, then what the machine has left (`--json` for a script).
 Run it before something heavy, or when the machine struggles. It stops nothing:
 never stop a session the user has open; name the largest ones instead.
 
+## After a crash
+
+`ccs resume` lists the sessions that a kill, a crash or a power cut ended, with
+the folder, the last message and the command that reopens each (`--json` for a
+script). Report the list; "unknown" means that the files do not tell, so say
+that too. `ccs resume <n>` opens an interactive session: that is for the user
+to run in a terminal, not for you.
+
 ## Long runs
 
 - `ccs caffeine on` — the machine stays awake exactly while claude runs.

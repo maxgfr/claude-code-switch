@@ -1880,7 +1880,7 @@ for c in kill --kill stop "--json kill"; do
     assert_exit "there is no such thing as ram $c" "1" "$CCS" ram $c
 done
 assert_eq "nothing was ever signalled" "false" "$([ -e "$SS/killed" ] && echo true || echo false)"
-assert_eq "and no code of it could" "" "$(awk '/^# --- What the sessions weigh/, /^cmd_version/' "$CCS" | grep -wE 'p?kill|killall|trap' || true)"
+assert_eq "and no code of it could" "" "$(awk '/^# --- What the sessions weigh/, /^# --- Sessions that were cut off/' "$CCS" | grep -wE 'p?kill|killall|trap' || true)"
 ss_end
 
 printf '\033[1m[ram: which processes are sessions]\033[0m\n'
@@ -1956,6 +1956,218 @@ printf '#!/bin/sh\nexit 1\n' > "$SS/sysctl"
 out=$("$CCS" ram 2>&1)
 assert_contains "unknown is said" "free memory unknown" "$out"
 assert_not_contains "and is not low" "low" "$out"
+ss_end
+
+# rs_user / rs_said / rs_tool / rs_line write one line of the transcript $R, made
+# by rs_new <session id> <folder>. Clock: 2026-12-23, <hh:mm:ss>.
+rs_new() {
+    R_CWD="$2"; R_VERSION=2.1.357; R_FROM=cli; R_SIDE=false
+    R="$TEST_CONFIG_DIR/.claude/projects/$(printf '%s' "$2" | tr -c 'a-zA-Z0-9' '-')/$1.jsonl"
+    mkdir -p "${R%/*}"
+}
+rs_agent() {  # <agent id> [meta]: the lines go to that sub-agent until the next rs_new
+    R="${R%%/subagents/*}"; R="${R%.jsonl}/subagents/agent-$1.jsonl"
+    R_SIDE=true
+    mkdir -p "${R%/*}"
+    if [ $# -gt 1 ]; then printf '%s' "$2" > "${R%.jsonl}.meta.json"; fi
+}
+rs_line() {
+    jq -nc --arg t "2026-12-23T$1.000Z" --arg cwd "$R_CWD" --arg v "$R_VERSION" --arg from "$R_FROM" --argjson side "$R_SIDE" --argjson o "$2" \
+        '{isSidechain: $side, timestamp: $t, cwd: $cwd, version: $v, entrypoint: $from} + $o' >> "$R"
+}
+rs_user() { rs_line "$1" "$(jq -nc --arg c "$2" '{type: "user", message: {role: "user", content: $c}}')"; }
+rs_said() { rs_line "$1" '{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}'; }
+rs_tool() { rs_line "$1" '{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}'; }
+rs_exit() { printf '{"type":"cost-state","sessionId":"x"}\n{"type":"cost-state","sessionId":"x"}\n' >> "$R"; }
+# <n of the id> → status, why, mid_turn
+rs_is() { "$CCS" resume --all --json 2>&1 | jq -r --arg id "$1" '[.sessions[] | select(.session_id == $id) | .status, .why, (.mid_turn | tostring)] | join("|")'; }
+S1=00000001-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+S2=00000002-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+S3=00000003-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+S4=00000004-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+
+printf '\033[1m[resume: cut off, closed or open]\033[0m\n'
+ss_setup
+ss_proc 1 0 1000 "10-00:00:00" /sbin/init
+assert_contains "no transcript at all" "No session was cut off in the last 7 days" "$("$CCS" resume 2>&1)"
+rs_new $S1 /srv/app
+rs_user 10:00:00 "first"; rs_said 10:00:05
+printf '{"type":"last-prompt","lastPrompt":"first","sessionId":"x"}\n{"type":"mode","mode":"normal"}\n' >> "$R"
+assert_eq "no trace of an exit" "interrupted|never closed|false" "$(rs_is $S1)"
+rs_exit
+assert_eq "an exit after the last turn" "" "$(rs_is $S1)"
+printf '{"type":"last-prompt","lastPrompt":"first","sessionId":"x"}\n' >> "$R"
+assert_eq "whatever is written behind it" "" "$(rs_is $S1)"
+rs_user 11:00:00 "second"
+assert_eq "continued since, and cut off while Claude answers" "interrupted|never closed|true" "$(rs_is $S1)"
+rs_exit
+assert_eq "closed before the answer" "interrupted|closed in the middle of a turn|true" "$(rs_is $S1)"
+rs_tool 11:00:10; rs_exit
+assert_eq "closed while a tool ran" "interrupted|closed in the middle of a turn|true" "$(rs_is $S1)"
+rs_line 11:00:20 '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}'; rs_exit
+assert_eq "stopped by the user, then closed" "" "$(rs_is $S1)"
+rs_new $S2 /srv/app
+printf '{"type":"mode","mode":"normal"}\n' > "$R"
+assert_eq "a session where nothing was said" "" "$(rs_is $S2)"
+rs_user 10:00:00 "go"
+ss_open 9000001 $S2 /srv/app
+assert_eq "its process is gone, its file still there" "interrupted|its process is gone|true" "$(rs_is $S2)"
+ss_proc 9000001 1 1000 "01:00" claude
+assert_eq "open now" "" "$(rs_is $S2)"
+assert_contains "and not to be opened twice" "open in process 9000001" "$("$CCS" resume $S2 2>&1 || true)"
+ss_end
+
+printf '\033[1m[resume: unknown rather than a guess]\033[0m\n'
+ss_setup
+ss_proc 1 0 1000 "10-00:00:00" /sbin/init
+rs_new $S1 /srv/app
+R_VERSION=2.1.299; rs_user 10:00:00 "go"; rs_said 10:00:05
+assert_contains "a version that may write nothing on exit" "unknown|Claude Code 2.1.299" "$(rs_is $S1)"
+rs_exit
+assert_eq "it did: closed" "" "$(rs_is $S1)"
+R_VERSION=2.1.1000; rs_said 10:01:00
+assert_contains "a later version, which may have dropped that line" "unknown|no session of Claude Code 2.1.1000" "$(rs_is $S1)"
+rs_new $S4 /srv/app; R_VERSION=2.1.999; rs_user 09:00:00 "go"; rs_said 09:00:05; rs_exit
+assert_contains "an earlier one that closed proves nothing" "unknown" "$(rs_is $S1)"
+R_VERSION=2.1.1000; R_FROM=sdk-cli; rs_said 09:01:00; rs_exit
+assert_contains "nor does a headless one" "unknown" "$(rs_is $S1)"
+R_FROM=cli; rs_said 09:02:00; rs_exit
+assert_eq "until a session of it is seen to close" "interrupted|never closed|false" "$(rs_is $S1)"
+rs_new $S1 /srv/app
+R_FROM=claude-vscode; rs_said 10:02:00
+assert_eq "another program" "unknown|opened by claude-vscode|false" "$(rs_is $S1)"
+ss_open 9000001 $S1 /srv/app
+assert_contains "unless its process is known to be gone" "interrupted" "$(rs_is $S1)"
+ss_open 9000001 $S1 /srv/app '{"pidDomain":"linux:other-machine:pid:[1]"}'
+assert_contains "in a container" "unknown|may be open on another machine" "$(rs_is $S1)"
+rm "$TEST_CONFIG_DIR/.claude/sessions/9000001.json"
+R_FROM=cli; rs_said 10:03:00
+mkdir -p "$TEST_CONFIG_DIR/.claude/jobs/00000001"
+assert_contains "a background session" "unknown|background session" "$(rs_is $S1)"
+assert_contains "the list says unknown" "Unknown: background session, see: claude agents" "$("$CCS" resume 2>&1)"
+rs_new $S2 /srv/app
+rs_user 10:00:00 "go"
+head -c 5000000 /dev/zero | tr '\0' 'x' >> "$R"
+assert_contains "no message within reach" "unknown|no message near the end" "$(rs_is $S2)"
+rs_new $S3 /srv/app
+rs_user 10:00:00 "go"; rs_said 10:00:05
+{ printf '{"type":"progress","data":"'; head -c 100000 /dev/zero | tr '\0' 'x'; printf '"}\n'; } >> "$R"
+assert_eq "one behind a long line is found" "interrupted|never closed|false" "$(rs_is $S3)"
+printf '{"type":"user","message":{"role":"us' >> "$R"
+assert_eq "a last line cut in half is no obstacle" "interrupted|never closed|false" "$(rs_is $S3)"
+ss_end
+
+printf '\033[1m[resume: the list]\033[0m\n'
+ss_setup
+ss_proc 1 0 1000 "10-00:00:00" /sbin/init
+mkdir -p "$TEST_CONFIG_DIR/code/my shop"
+rs_new $S1 "$TEST_CONFIG_DIR/code/my shop"
+rs_user 09:00:00 "Fix the total$(printf '\033[31m') of the cart
+when a coupon is applied twice, and add a test for each of the rounding rules"
+rs_line 09:00:01 '{"type":"user","isMeta":true,"message":{"role":"user","content":"meta text"}}'
+rs_tool 09:00:02
+rs_line 09:00:03 '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"tool output"}]}}'
+R_CWD=/srv/elsewhere; rs_tool 09:00:04
+rs_new $S2 /srv/api
+rs_user 12:00:00 "newer"; rs_said 12:00:01
+rs_user 12:00:02 "<task-notification>noise</task-notification>"; rs_said 12:00:03
+rs_new $S3 /srv/api
+R_FROM=sdk-cli; rs_user 13:00:00 "headless"
+printf 'x' > "$TEST_CONFIG_DIR/.claude/projects/-srv-api/$S4.orphaned-1.jsonl"
+out=$("$CCS" resume 2>&1)
+assert_eq "newest first" "$S2 $S1" "$(printf '%s\n' "$out" | sed -n 's/.*claude --resume //p' | tr '\n' ' ' | sed 's/ $//')"
+assert_contains "the command, from the folder the session began in" "cd '$TEST_CONFIG_DIR/code/my shop' && claude --resume $S1" "$out"
+assert_contains "quoted only when needed" "cd /srv/api && claude --resume $S2" "$out"
+assert_contains "the folder from home, the date" "2026-12-23" "$(printf '%s\n' "$out" | grep '[~]/code/my shop$')"
+assert_contains "the first words of the last message, on one line" '"Fix the total' "$out"
+assert_not_contains "shortened" "rounding" "$out"
+assert_not_contains "without control characters" "$(printf '\033')" "$out"
+assert_contains "a notice is not a message" '"newer"' "$out"
+assert_contains "headless runs are counted" "1 claude -p run left out" "$out"
+assert_contains "and listed with --all" '"headless"' "$("$CCS" resume --all 2>&1)"
+assert_eq "json" '["interrupted","2026-12-23T12:00:03.000Z","/srv/api","newer","claude --resume '$S2'"]' \
+    "$("$CCS" resume --json 2>/dev/null | jq -c '.sessions[0] | [.status, .last_activity, .folder, .prompt, .command]')"
+assert_eq "the list is private" "600" "$(stat -c '%a' "$TEST_CONFIG_DIR/.claude-provider/resume-list" 2>/dev/null || stat -f '%Lp' "$TEST_CONFIG_DIR/.claude-provider/resume-list")"
+for i in 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+    rs_new "000000$i-aaaa-4aaa-8aaa-aaaaaaaaaaaa" /srv/many; rs_user "14:00:$i" "m$i"
+done
+out=$("$CCS" resume 2>&1)
+assert_eq "twenty at most" "20" "$(printf '%s\n' "$out" | grep -c 'claude --resume')"
+assert_contains "and how many are left" "3 more, older" "$out"
+assert_eq "all of them with --all" "24" "$("$CCS" resume --all 2>&1 | grep -c 'claude --resume')"
+find "$TEST_CONFIG_DIR/.claude/projects" -name '*.jsonl' -exec touch -t 202601010000 {} +
+assert_contains "old ones are left out" "No session was cut off" "$("$CCS" resume 2>&1)"
+assert_eq "--days goes further back" "20" "$("$CCS" resume --days 9000 2>&1 | grep -c 'claude --resume')"
+for c in "--days" "--days 0" "--days x" "--nope" "nope" "--json x"; do
+    # shellcheck disable=SC2086  # words, on purpose
+    assert_exit "refused: resume $c" "1" "$CCS" resume $c
+done
+ss_end
+
+printf '\033[1m[resume: sub-agents]\033[0m\n'
+ss_setup
+ss_proc 1 0 1000 "10-00:00:00" /sbin/init
+agents() { "$CCS" resume --json 2>/dev/null | jq -c '.sessions[0] | [.subagents, .subagents_exact]'; }
+main() { rs_new $S1 /srv/app; }
+main; rs_user 10:00:00 "go"; rs_said 10:00:05
+assert_eq "none" "[0,true]" "$(agents)"
+rs_agent a1 '{"toolUseId":"u1","spawnDepth":1}'; rs_user 10:00:01 "work"; rs_tool 10:00:09
+assert_eq "one that was running a tool" "[1,true]" "$(agents)"
+assert_contains "in words" "Cut off between two turns, with 1 sub-agent at work" "$("$CCS" resume 2>&1)"
+rs_agent a2; rs_user 10:00:01 "work"
+rs_agent a3; rs_user 10:00:01 "work"; rs_said 10:00:02
+rs_agent a4; rs_user 10:00:01 "work"; rs_line 10:00:02 '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}'
+rs_agent a5 '{"finished":true}'; rs_user 10:00:01 "work"; rs_tool 10:00:02
+assert_eq "finished and stopped ones are not counted" "[2,true]" "$(agents)"
+assert_contains "in words" "with 2 sub-agents at work" "$("$CCS" resume 2>&1)"
+main
+rs_line 10:00:02 '{"type":"user","toolUseResult":{"status":"async_launched"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"launched"}]}}'
+rs_line 10:00:10 '{"type":"user","toolUseResult":{"status":"async_launched"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"launched"}]}}'
+assert_eq "being launched is not an end" "[2,true]" "$(agents)"
+rs_line 10:05:00 '{"type":"queue-operation","content":"<task-notification>\n<task-id>a2</task-id>\n<status>stopped</status>"}'
+assert_eq "one that an earlier run left behind" "[1,true]" "$(agents)"
+rs_agent a6 '{"spawnDepth":2}'; rs_user 10:06:00 "work"
+assert_eq "one started by another agent cannot be sure" "[1,false]" "$(agents)"
+assert_contains "in words" "with at least 1 sub-agent(s) at work" "$("$CCS" resume 2>&1)"
+rm "$TEST_CONFIG_DIR"/.claude/projects/-srv-app/$S1/subagents/agent-a6.*
+main
+{ printf '{"type":"progress","data":"'; head -c 5000000 /dev/zero | tr '\0' 'x'; printf '"}\n'; } >> "$R"
+rs_user 10:10:00 "next"; rs_said 10:10:05
+assert_eq "one from before what is read: not claimed" "[0,false]" "$(agents)"
+assert_not_contains "nor hinted at" "sub-agent" "$("$CCS" resume 2>&1)"
+rs_agent a7; rs_user 10:11:00 "work"
+assert_eq "one after it is" "[1,false]" "$(agents)"
+ss_end
+
+printf '\033[1m[resume: opening one]\033[0m\n'
+ss_setup
+ss_proc 1 0 1000 "10-00:00:00" /sbin/init
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/sh\nprintf "%%s|" "$PWD" "${CCS_PROVIDER-none}" "$@"\n' > "$SS/claude"; chmod +x "$SS/claude"
+A="$(cd "$TEST_CONFIG_DIR" && pwd -P)/it's here"
+mkdir -p "$A"
+rs_new $S1 "$A"; rs_user 10:00:00 "older"
+rs_new $S2 /srv/gone/away; rs_user 11:00:00 "newer"
+assert_contains "a number needs a list" "Run 'ccs resume' first" "$("$CCS" resume 1 2>&1 || true)"
+out=$("$CCS" resume 2>&1)
+assert_eq "the printed command is what a shell needs" "$A|none|--resume|$S1|" \
+    "$(sh -c "$(printf '%s\n' "$out" | sed -n "s/^ *\(cd .*$S1\)$/\1/p")")"
+assert_eq "by number: in its folder, with what follows" "$A|none|--resume|$S1|--model|opus|" "$("$CCS" resume 2 --model opus 2>/dev/null)"
+assert_eq "by id" "$A|none|--resume|$S1|" "$("$CCS" resume $S1 2>/dev/null)"
+rs_new $S3 /srv/app; rs_user 12:00:00 "newest"
+assert_eq "the number is the one that was shown" "$A|none|--resume|$S1|" "$("$CCS" resume 2 2>/dev/null)"
+set_all_keys "test-key-123"
+"$CCS" use zai >/dev/null 2>&1
+assert_eq "through the active provider" "$A|zai|--resume|$S1|" "$("$CCS" resume 2 2>/dev/null)"
+out=$("$CCS" resume 1 2>&1 || true)
+assert_contains "its folder is gone" "is gone: /srv/gone/away" "$out"
+assert_contains "and what is left to do" "claude --resume $S2" "$out"
+for c in 0 3 99999 1a 1-2 00000009-aaaa-4aaa-8aaa-aaaaaaaaaaaa; do
+    assert_exit "no session $c" "1" "$CCS" resume "$c"
+done
+before=$(find "$TEST_CONFIG_DIR/.claude" -type f -exec cksum {} +)
+"$CCS" resume --all >/dev/null 2>&1
+assert_eq "nothing under .claude is written" "$before" "$(find "$TEST_CONFIG_DIR/.claude" -type f -exec cksum {} +)"
 ss_end
 
 # -- Context window: pinned via config --
@@ -5940,7 +6152,7 @@ assert_eq "description present and within the 1024-char limit" "true" \
     "$([ -n "$desc" ] && [ "${#desc}" -le 1024 ] && echo true || echo false)"
 # The commands an agent changes things with, and every pack ccs ships — read
 # from ccs itself, so a new pack the skill does not mention fails here
-for c in use with config pack sync notify statusline caffeine relaunch ram doctor status reset purge \
+for c in use with config pack sync notify statusline caffeine relaunch ram resume doctor status reset purge \
          $(sed -n 's/^PACK_NAMES="\(.*\)"$/\1/p' "$CCS"); do
     assert_eq "the skill covers '$c'" "true" "$(grep -qw -- "$c" "$SKILL" && echo true || echo false)"
 done
