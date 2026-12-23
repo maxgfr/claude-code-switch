@@ -4009,6 +4009,17 @@ assert_eq "the pull was cut in the middle" "false" "$([ -L "$CLAUDE_HOME/skills/
 killed sync push
 "$CCS" sync push >/dev/null 2>&1
 whole "a push after two cuts"
+# What is changed before the next sync is an edit: neither part of the restore,
+# which would replace it, nor of what the restore replaces
+killed sync pull
+printf 'after the cut\n' > "$CLAUDE_HOME/commands/after.md"
+printf 'edited after the cut\n' > "$CLAUDE_HOME/commands/go.md"
+"$CCS" sync push >/dev/null 2>&1
+whole "a push after a cut and an edit"
+for f in after:after go:"edited after"; do
+    assert_eq "commands/${f%%:*}.md, written after the cut, stays" "${f#*:} the cut" "$(cat "$CLAUDE_HOME/commands/${f%%:*}.md" 2>/dev/null)"
+    assert_eq "and is published" "${f#*:} the cut" "$(git -C "$TEST_CONFIG_DIR/remote.git" show "HEAD:commands/${f%%:*}.md" 2>/dev/null)"
+done
 killed sync pull
 "$CCS" sync pull >/dev/null 2>&1
 whole "a pull after a cut"

@@ -913,7 +913,7 @@ version into the remote's, or replaces it where both changed the same lines.
 Either way `~/.claude` is snapshotted into
 `~/.claude-provider/sync-backup/<timestamp>/` before a single byte is written, and
 `--dry-run` shows the change first and writes nothing. If a restore is killed halfway, the next sync
-completes it before anything else; a preview says so and stops.
+completes it before anything else and keeps what you changed in between; a preview says so and stops.
 
 **A file that ccs cannot read, copy or write stops the sync**, with its name and a non-zero exit code:
 nothing is pushed or restored, and `~/.claude` stays or is put back as it was. The same goes for a

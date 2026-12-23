@@ -570,6 +570,9 @@ config.
 - The marker of a restore also has its mode, whether the ccs config was to be merged and what
   `~/.claude` was in step with, lines 3 to 5: finished as a mirror, an additive pull deleted what it
   had been asked to keep
+- **An edit made between a cut and the end of that restore is kept** (`sync_keep_since`). It is told
+  from the restore's own work by the snapshot in the marker and by `HEAD`: a file that is in neither
+  was written since, unless it is the beginning of `HEAD`'s version, which is how a cut leaves one
 - **What a restore sets aside is in `~/.claude/.ccs-restore`, with its list.** Links, `.git` folders
   and ignored files used to wait in a `mktemp -d` that nothing knew about after a kill. The list is
   written before the first move and followed by the next `sync_apply`: the `.gitignore` that would

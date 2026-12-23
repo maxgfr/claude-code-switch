@@ -5409,7 +5409,7 @@ sync_lock_or_die() {
 # snapshot: the watchdog waits while it exists, and the next sync finishes that
 # restore instead of publishing the gaps (see sync_recover).
 sync_restore() {
-    local prune="$1" was
+    local prune="$1" was since
     SYNC_TREE=$(mktemp -d) || die "could not create a temporary folder — nothing was restored"
     if ! sync_materialize "$SYNC_DIR" "$SYNC_TREE" "$SYNC_KIND" || ! sync_rewrite_home "$SYNC_TREE" show; then
         sync_stop "the backup could not be read whole — nothing was restored"
@@ -5424,7 +5424,14 @@ sync_restore() {
     fi
     sync_check_settings "$SYNC_TREE"
     SYNC_MARKER=$(sync_git rev-parse HEAD && printf '%s\n%s\n%s\n%s' "$SYNC_LAST_BACKUP" "$prune" "${SYNC_MERGE_CCS:-}" "$was")
-    sync_apply "$SYNC_TREE" "$prune"
+    SYNC_SINCE=""
+    if [ -n "${SYNC_FIRST:-}" ] && [ -n "$SYNC_LAST_BACKUP" ]; then
+        since=$( cd "$SYNC_LAST_BACKUP" && find . -type f ) || sync_stop "cannot read $SYNC_LAST_BACKUP — nothing was restored"
+        sync_apply "$SYNC_TREE" "$prune"
+        sync_keep_since "$since"
+    else
+        sync_apply "$SYNC_TREE" "$prune"
+    fi
     sync_reattach_ccs_hooks
     if [ -n "${SYNC_MERGE_CCS:-}" ] && [ "${SYNC_INCLUDE_CCS:-}" = "true" ]; then
         sync_merge_ccs_config "$SYNC_TREE" "" "$prune" "$was"
@@ -5639,10 +5646,12 @@ sync_remember_leftovers() {
     if sync_compare "$list" "$was" && [ -n "$SYNC_HERE" ]; then
         # shellcheck disable=SC2030  # for these commands only
         tree=$( export GIT_INDEX_FILE="${index}/index"
-            sync_git read-tree --empty && sync_tree_list "$SYNC_HERE" | CCS_MERGES="$SYNC_MERGES" LC_ALL=C awk '
+            sync_git read-tree --empty && sync_tree_list "$SYNC_HERE" | CCS_MERGES="$SYNC_MERGES" CCS_SINCE="$SYNC_SINCE" LC_ALL=C awk '
                 BEGIN {
                     n = split(ENVIRON["CCS_MERGES"], m, "\n")
                     for (i = 1; i <= n; i++) merges[substr(m[i], index(m[i], "\t") + 1)]
+                    n = split(ENVIRON["CCS_SINCE"], m, "\n")
+                    for (i = 1; i <= n; i++) merges[m[i]]
                 }
                 FILENAME == ARGV[1] {
                     split($0, f, "\t"); p = substr($0, length(f[1]) + length(f[2]) + 3)
@@ -5741,6 +5750,36 @@ sync_prune_mode() {
     if [ "$SYNC_PRUNE" = "false" ]; then printf 'false'; else printf 'true'; fi
 }
 
+# sync_keep_since <files> — a file changed between a cut and the end of that
+# restore is an edit like any other: the version of the last snapshot comes back.
+# It is none when the first snapshot has it too, or when it is the beginning of
+# what was being restored, which is as far as the cut one had written it.
+sync_keep_since() {
+    local f size from now
+    while IFS= read -r f; do
+        f=${f#./}
+        [ -n "$f" ] || continue
+        from="${SYNC_LAST_BACKUP}/${f}" now="${CLAUDE_DIR}/${f}"
+        ! cmp -s "$from" "$now" 2>/dev/null || continue
+        ! cmp -s "$from" "${SYNC_FIRST}/${f}" 2>/dev/null || continue
+        if [ -f "$now" ]; then
+            # Rules are merged
+            case "$f" in */.gitignore) continue ;; esac
+            size=$(($(wc -c < "$from")))
+            ! head -c "$size" "$now" 2>/dev/null | cmp -s - "$from" || continue
+        fi
+        { mkdir -p "$(dirname "$now")" && cp -p "$from" "$now"; } 2>/dev/null || {
+            rm -f "$SYNC_CRITICAL_FILE"
+            die "could not put $now back, which was changed after a restore had been interrupted: it is in $SYNC_LAST_BACKUP"
+        }
+        [ "$SYNC_KIND" != "gist" ] || f=$(printf '%s' "$f" | sed 's/%/%25/g; s#/#%2F#g')
+        SYNC_SINCE="${SYNC_SINCE}${f}
+"
+    done <<EOF
+$1
+EOF
+}
+
 # Finish a restore that was killed halfway. `sync_recover pull`: a pull follows,
 # which brings back what is missing when this cannot.
 sync_recover() {
@@ -5758,7 +5797,15 @@ sync_recover() {
         [ -n "$prune" ] || prune=$(sync_prune_mode)
         SYNC_MERGE_CCS=$(sed -n 4p "$SYNC_CRITICAL_FILE" 2>/dev/null) || SYNC_MERGE_CCS=""
         SYNC_BASE=$(sed -n 5p "$SYNC_CRITICAL_FILE" 2>/dev/null) || SYNC_BASE=""
+        # An older ccs wrote less into the marker, and then nothing tells an edit
+        SYNC_FIRST=""
+        if [ -d "$snap" ]; then
+            SYNC_FIRST="$snap"
+        elif [ -z "$snap" ] && [ -n "$(sed -n 3p "$SYNC_CRITICAL_FILE")" ]; then
+            SYNC_FIRST="${SYNC_BACKUP_DIR}/none"
+        fi
         sync_restore "$prune"
+        SYNC_FIRST=""
         SYNC_MERGE_CCS=""
         SYNC_BASE=""
     elif [ -n "$snap" ] && [ -d "$snap" ]; then
@@ -6622,7 +6669,7 @@ cmd_sync_import() {
         if [ "$(sync_git rev-parse HEAD 2>/dev/null)" = "$head" ]; then
             sync_mark local
             sync_mark pushed
-            SYNC_MERGES=""
+            SYNC_MERGES="" SYNC_SINCE=""
             sync_remember_leftovers ""
             sync_write_state
         else
