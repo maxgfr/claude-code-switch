@@ -4653,6 +4653,32 @@ for kind in repo gist; do
     teardown
 done
 
+# A folder with only ignored files in it is not ignored itself
+for kind in repo gist; do
+    sync_setup
+    make_claude_home
+    sync_init_repo
+    "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    mkdir "$CLAUDE_HOME/skills/demo/data"
+    printf '*.log\n' > "$CLAUDE_HOME/skills/demo/.gitignore"
+    printf 'mine\n' > "$CLAUDE_HOME/skills/demo/data/a.log"
+    "$CCS" sync push >/dev/null 2>&1
+    OTHER="$TEST_CONFIG_DIR/other-home"
+    mkdir "$OTHER"
+    HOME="$OTHER" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+    HOME="$OTHER" "$CCS" config set _sync kind "$kind" >/dev/null 2>&1
+    HOME="$OTHER" "$CCS" sync pull >/dev/null 2>&1
+    mkdir "$OTHER/.claude/skills/demo/data"
+    printf 'theirs\n' > "$OTHER/.claude/skills/demo/data/notes.md"
+    HOME="$OTHER" "$CCS" sync push >/dev/null 2>&1
+    "$CCS" sync pull >/dev/null 2>&1
+    assert_eq "$kind: a file next to ignored ones arrives" "theirs" "$(cat "$CLAUDE_HOME/skills/demo/data/notes.md" 2>/dev/null)"
+    assert_eq "$kind: and the ignored one stays" "mine" "$(cat "$CLAUDE_HOME/skills/demo/data/a.log" 2>/dev/null)"
+    "$CCS" sync push >/dev/null 2>&1
+    assert_contains "$kind: the next push does not delete it" "notes.md" "$(remote_files)"
+    teardown
+done
+
 # What cannot be read is in no snapshot, so nothing is restored. A dead link has no content
 sync_setup
 make_claude_home

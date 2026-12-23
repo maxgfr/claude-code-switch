@@ -434,8 +434,10 @@ config.
   checkout below, linked at any depth or made in place (`sync_ignored_in_checkouts`,
   `.git/info/exclude` and a local `core.excludesFile` are in none of the copied files). When a
   checkout ignores the linked directory itself, only the rules that match the directory are set aside
-  (`sync_ignored_below`). The list comes from `git ls-files`, not `check-ignore --stdin`, which
-  misses accented names that `tar` wrote decomposed on macOS
+  (`sync_ignored_below`). The list comes from `git status --ignored=matching`, not `check-ignore
+  --stdin`, which misses accented names that `tar` wrote decomposed on macOS, nor `ls-files --directory`,
+  which lists a folder that only happens to hold nothing but ignored files: a pull then left out what
+  another machine had put there, and the next push deleted it
 - **An ignored entry of `SYNC_PATHS` is neither published nor deleted.** Global rules often list
   `CLAUDE.md`, and `~/.claude/.gitignore` can exclude a folder (`sync_ignored_whole`); leaving it out of the staged tree removed it from the remote, then from every other
   machine. `sync_keep_top_level` puts `HEAD`'s version back in the staged tree, and the push, `sync

@@ -4434,12 +4434,20 @@ sync_topmost() {
 # itself: `check-ignore` compares the names it is given byte for byte, and tar
 # writes an accented one decomposed on macOS, so it missed what `git add` skips.
 # Returns 1 when git could not tell, which must never read as "nothing ignored".
+# Not `ls-files --directory`: that lists a folder in which every file happens to
+# be ignored, and what another machine had put there was held back, then deleted.
 sync_list_ignored() {
-    local dir="$1" list rc=0
+    local dir="$1" list prefix rc=0
     shift
     list=$(mktemp)
-    ( cd "$dir" && git "$@" ls-files -o -i --exclude-standard --directory -z ) > "$list" 2>/dev/null || rc=1
-    [ "$rc" -ne 0 ] || tr '\n\0' '\1\n' < "$list" | awk 'index($0, "\1") == 0' | sed 's|/$||' | sync_topmost
+    prefix=$(cd "$dir" && git "$@" rev-parse --show-prefix 2>/dev/null) || rc=1
+    ( cd "$dir" && git --no-optional-locks "$@" status --porcelain -z --no-renames \
+        --ignored=matching --untracked-files=all -- . ) > "$list" 2>/dev/null || rc=1
+    # The paths are relative to the top of the repository
+    [ "$rc" -ne 0 ] || tr '\n\0' '\1\n' < "$list" | CCS_P="$prefix" LC_ALL=C awk '
+        BEGIN { p = ENVIRON["CCS_P"] }
+        index($0, "!! ") == 1 && !index($0, "\1") && substr($0, 4, length(p)) == p { print substr($0, 4 + length(p)) }' \
+        | sed 's|/$||; /^$/d' | sync_topmost
     rm -f "$list"
     return "$rc"
 }
