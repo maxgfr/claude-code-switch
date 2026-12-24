@@ -7984,7 +7984,7 @@ resume_tails() {
 # ended, interrupted or unknown, and why. Never a guess: what no file settles
 # is unknown.
 resume_scan() {
-    local records missing open f job jobs=""
+    local records missing begun open f job jobs=""
     records=$(resume_tails "$RESUME_TAIL")
     # No message in there: a long tail of output. Once more, further back. A
     # small file without one is a session where nothing was said.
@@ -7996,6 +7996,12 @@ resume_scan() {
         records="$records
 $(printf '%s\n' "$missing" | resume_tails "$RESUME_TAIL_MAX")"
     fi
+    # A session that left its folder long ago: only the start of the transcript
+    # still names the one that claude --resume finds it from
+    begun=$(printf '%s\n' "$records" | jq -r '(.file | split("/")[-2]) as $dir
+        | select(.said != null and all(.cwds[]; gsub("[^a-zA-Z0-9]"; "-") != $dir)) | .file' | while IFS= read -r f; do
+        LC_ALL=C grep -am 1 '"cwd":"' "$f" | jq -c --arg file "$f" 'select(.cwd) | {file: $file, begun: .cwd}' 2>/dev/null || true
+    done)
     for job in "$CLAUDE_DIR"/jobs/*/; do
         [ -d "$job" ] || continue
         job=${job%/}
@@ -8004,16 +8010,17 @@ $(printf '%s\n' "$missing" | resume_tails "$RESUME_TAIL_MAX")"
     open=$(sessions_snapshot) || exit 1
     open=$(printf '%s\n' "$open" | jq -Rnc "$SESSIONS_JQ"'machine | .open') || die "could not read the list of processes"
     # The open sessions first: a list can outgrow what an argument may hold
-    printf '%s\n' "$open" "$records" | jq -sc --arg jobs "$jobs" --arg since "$SESSIONS_SINCE" --arg checked "$SESSIONS_CHECKED" '
+    printf '%s\n' "$open" "$begun" "$records" | jq -sc --arg jobs "$jobs" --arg since "$SESSIONS_SINCE" --arg checked "$SESSIONS_CHECKED" '
         def version: . // "0" | tostring | split(".") | map(tonumber? // 0);
         def closed: .cost != null and .cost > (.said // 0);
         ($jobs | split(" ")) as $jobs | .[0] as $open | .[1:]
+        | (map(select(.begun)) | map({key: .file, value: .begun}) | from_entries) as $begun | map(select(.begun | not))
         | map(select(closed) | {entrypoint, version: (.version | version)}) as $seen
         | map((.file | split("/")) as $path
             | ($path[-1] | rtrimstr(".jsonl")) as $id
             | ([$open[] | select(.sessionId == $id)] | sort_by(.alive == true) | last) as $o
             # The folder it was started in, whatever it changed to since
-            | (first(.cwds[] | select(gsub("[^a-zA-Z0-9]"; "-") == $path[-2])) // $o.cwd // .cwds[-1]) as $cwd
+            | (first((.cwds[], ($begun[.file] // empty)) | select(gsub("[^a-zA-Z0-9]"; "-") == $path[-2])) // $o.cwd // .cwds[-1]) as $cwd
             | closed as $closed | (.version | version) as $v | .entrypoint as $from
             | {session_id: $id, folder: $cwd, last_activity: .at, prompt, version, entrypoint,
                mid_turn: (.stand == "open"), transcript: .file, pid: null}

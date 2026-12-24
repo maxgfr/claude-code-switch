@@ -2176,6 +2176,13 @@ assert_eq "the printed command is what a shell needs" "$A|none|--resume|$S1|" \
     "$(sh -c "$(printf '%s\n' "$out" | sed -n "s/^ *\(cd .*$S1\)$/\1/p")")"
 assert_eq "by number: in its folder, with what follows" "$A|none|--resume|$S1|--model|opus|" "$("$CCS" resume 2 --model opus 2>/dev/null)"
 assert_eq "by id" "$A|none|--resume|$S1|" "$("$CCS" resume $S1 2>/dev/null)"
+mkdir -p "$A/web"
+rs_new $S4 "$A"; rs_user 09:00:00 "work in web"
+R_CWD="$A/web"; rs_tool 09:00:01
+{ printf '{"type":"progress","data":"'; head -c 100000 /dev/zero | tr '\0' 'x'; printf '"}\n'; } >> "$R"
+rs_user 09:10:00 "and then"
+assert_eq "in the folder it began in, however long ago it left it" "$A|none|--resume|$S4|" "$("$CCS" resume $S4 2>/dev/null)"
+rm "$R"
 rs_new $S3 /srv/app; rs_user 12:00:00 "newest"
 assert_eq "the number is the one that was shown" "$A|none|--resume|$S1|" "$("$CCS" resume 2 2>/dev/null)"
 set_all_keys "test-key-123"
