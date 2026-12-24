@@ -5873,6 +5873,31 @@ for kind in repo gist; do
     assert_eq "$kind: and both edits" "top Aend B" "$(sed -n '1p;$p' "$CLAUDE_HOME/commands/both.md" | tr -d '\n')"
     teardown
 done
+# An automatic sync is no request to give up what that pull left
+sync_setup
+make_claude_home
+B="$TEST_CONFIG_DIR/b"
+mkdir "$B"
+printf 'v1\n' > "$CLAUDE_HOME/commands/old.md"
+sync_init_repo
+"$CCS" sync push >/dev/null 2>&1
+HOME="$B" "$CCS" sync init --repo "$SYNC_REMOTE_URL" >/dev/null 2>&1
+HOME="$B" "$CCS" sync pull >/dev/null 2>&1
+printf 'run it, says A\n' > "$CLAUDE_HOME/commands/go.md"
+"$CCS" sync push >/dev/null 2>&1
+printf 'run it, says B\n' > "$B/.claude/commands/go.md"
+HOME="$B" "$CCS" sync pull --additive >/dev/null 2>&1
+for v in 2 3; do
+    printf 'v%s\n' "$v" > "$CLAUDE_HOME/commands/old.md"
+    "$CCS" sync push >/dev/null 2>&1
+    HOME="$B" CCS_SYNC_BATCH=1 "$CCS" sync pull >/dev/null 2>&1
+    assert_eq "an automatic sync brings what is new (v$v)" "v$v" "$(cat "$B/.claude/commands/old.md")"
+    assert_eq "and keeps the edit that an additive pull left (v$v)" "run it, says B" "$(cat "$B/.claude/commands/go.md")"
+done
+assert_eq "which it does not publish over theirs" "run it, says A" "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:commands/go.md)"
+HOME="$B" "$CCS" sync push >/dev/null 2>&1
+assert_eq "an explicit push does" "run it, says B" "$(git -C "$TEST_CONFIG_DIR/remote.git" show HEAD:commands/go.md)"
+teardown
 # An import has no version to compare with: whatever is here stays
 sync_setup
 make_claude_home

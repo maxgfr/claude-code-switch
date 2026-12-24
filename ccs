@@ -6463,13 +6463,29 @@ sync_leftovers_init() {
     if [ -n "$tree" ]; then sync_mark leftovers "$tree"; fi
 }
 
+# sync_never_sent <entry> <path> — the text of a leftover was never on the remote:
+# it is an edit that an additive pull left as it is here. Not one behind a link,
+# which no restore touches, nor the ccs config, which is merged by key.
+sync_never_sent() {
+    local at="$2"
+    case "$at" in ccs/*|ccs%2F*) return 1 ;; esac
+    [ "$SYNC_KIND" != "gist" ] || at=$(printf '%s' "$at" | sed 's/%2F/\//g; s/%25/%/g')
+    while :; do
+        [ ! -L "${CLAUDE_DIR}/${at}" ] || return 1
+        case "$at" in */*) at=${at%/*} ;; *) break ;; esac
+    done
+    [ -z "$(sync_git log -1 --format=%h --find-object="${1##* }" HEAD -- ":(literal)$2" 2>/dev/null || printf 'unknown')" ]
+}
+
 # After staging: a leftover (above) that was not touched since is no edit. Where
 # the remote has a newer version, the automatic paths leave that one; an explicit
 # push publishes what is here. Where another machine deleted it, no push brings
-# it back, and SYNC_DROPPED lists it. With `look`, nothing is noted down.
+# it back, and SYNC_DROPPED lists it. SYNC_LEFT_EDIT is set when one that is left
+# out has a text the remote never had. With `look`, nothing is noted down.
 sync_drop_unedited() {
     local lists here v p f edited=""
     SYNC_DROPPED=""
+    SYNC_LEFT_EDIT=""
     sync_leftovers_init
     sync_has refs/ccs/leftovers || return 0
     lists=$(mktemp -d) && here=$(sync_git write-tree) || return 1
@@ -6489,7 +6505,13 @@ sync_drop_unedited() {
     while IFS="$(printf '\t')" read -r v p; do
         case "$v" in
             edited) edited=1; continue ;;
-            older)  [ -n "${CCS_SYNC_BATCH:-}" ] || continue ;;
+            older)
+                [ -n "${CCS_SYNC_BATCH:-}" ] || continue
+                if [ -z "$SYNC_LEFT_EDIT" ] \
+                    && sync_never_sent "$(sync_tree_list refs/ccs/leftovers | CCS_P="$p" LC_ALL=C awk '
+                        { i = index($0, "\t") } substr($0, i + 1) == ENVIRON["CCS_P"] { print substr($0, 1, i - 1) }')" "$p"; then
+                    SYNC_LEFT_EDIT=1
+                fi ;;
             gone)
                 f="$p"
                 [ "$SYNC_KIND" != "gist" ] || f=$(printf '%s' "$p" | sed 's/%2F/\//g; s/%25/%/g')
@@ -7636,7 +7658,9 @@ sync_auto_once() {
     # do it before the push: one that fails or times out must not leave the
     # working copy ahead of ~/.claude.
     if [ "$before" != "$(sync_git rev-parse HEAD 2>/dev/null || printf '-')" ]; then
-        sync_restore "$(sync_prune_mode)"
+        # A mirror would replace an edit that the user asked an additive pull to
+        # leave, and that no push has published yet
+        if [ -n "$SYNC_LEFT_EDIT" ]; then sync_restore false; else sync_restore "$(sync_prune_mode)"; fi
     fi
     sync_push_remote || return 1
     sync_write_state
