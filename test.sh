@@ -5841,6 +5841,7 @@ for kind in repo gist; do
     printf 'cache/\n.env\n' > "$B/.claude/skills/demo/.gitignore"
     printf 'mine\n' > "$B/.claude/skills/demo/.env"
     HOME="$B" "$CCS" config set zai opus_model from-b >/dev/null 2>&1
+    HOME="$B" "$CCS" config set _statusline line2 "" >/dev/null 2>&1
     out=$(HOME="$B" "$CCS" sync pull --additive --dry-run 2>&1)
     assert_contains "$kind: the preview names what stays" "commands/both.md" "$out"
     assert_not_contains "$kind: and not what is updated" "commands/stale.md" "$out"
@@ -5858,6 +5859,7 @@ for kind in repo gist; do
         assert_contains "$kind: the pull says that $f stays" "$f" "$out"
     done
     assert_eq "$kind: a provider value edited here stays" "from-b" "$(HOME="$B" "$CCS" config get zai opus_model)"
+    assert_eq "$kind: and one emptied here stays empty" "" "$(HOME="$B" "$CCS" config get _statusline line2)"
     assert_eq "$kind: another one is updated" "from-a-2" "$(HOME="$B" "$CCS" config get zai haiku_model)"
     # What B has left behind is no edit; what it edited is
     assert_exit "$kind: a push follows" "0" env HOME="$B" "$CCS" sync push

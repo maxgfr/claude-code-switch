@@ -7049,7 +7049,9 @@ sync_merge_ccs_config() {
         if [ "$prune" != "true" ]; then
             local_val=$(get_cfg "$section" "$key")
             [ "$value" != "$local_val" ] || continue
-            if [ -n "$local_val" ] && [ "$local_val" != "$(sync_config_value "$base" "$section" "$key")" ]; then continue; fi
+            # Emptied here is an edit too, not there at all is none
+            if eval "[ -n \"\${$(cfg_var "$section" "$key")+x}\" ]" \
+                && [ "$local_val" != "$(sync_config_value "$base" "$section" "$key")" ]; then continue; fi
         fi
         config_set "$section" "$key" "$value"
         count=$((count + 1))
