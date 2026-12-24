@@ -371,7 +371,7 @@ kind=gist            # gist | repo
 include_ccs=false    # also back up this file, with every api_key= blanked
 auto_launch=false    # sync on every `ccs` launch
 auto_hooks=false     # written by `ccs sync hooks on|off`
-prune=true           # a pull mirrors the remote; false only ever adds
+prune=true           # a pull mirrors the remote; false deletes nothing and keeps your edits
 ```
 
 Values run to the end of the line, so no trailing comments. Spaces around `=` and around a
@@ -1077,8 +1077,8 @@ have. Pushing uses your existing git credentials (SSH key or the `gh` credential
 
 ### Restoring, and what a pull can cost you
 
-A pull **mirrors** the remote: a file deleted there is deleted here, and an edit made here since the
-last push is replaced. With `--additive` (or `prune=false`) a pull **deletes nothing and overwrites
+A pull **mirrors** the remote: a file deleted there is deleted here, and what you edited or added here
+since the last push is replaced or removed (it stays in the snapshot below). With `--additive` (or `prune=false`) a pull **deletes nothing and overwrites
 no edit**: it adds the files that are missing here and updates those you did not change since the last
 sync. What it leaves although the remote has another version, it names; the next push merges your
 version into the remote's, or replaces it where both changed the same lines.
