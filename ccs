@@ -3605,7 +3605,10 @@ statusline_on() {
     # Recorded first: from here on, off can give it back
     tmp=$(mktemp) || die "could not create a temporary file — nothing was changed"
     if [ "$(statusline_current)" = "$cmd" ]; then
-        statusline_previous > "$tmp" || printf '{}\n' > "$tmp"
+        statusline_previous > "$tmp" || {
+            rm -f "$tmp"
+            die "cannot read $STATUSLINE_STATE_FILE, which holds the status line you had before — nothing was changed. Delete it to go on without that one"
+        }
     else
         jq 'if has("statusLine") then {previous: .statusLine} else {} end' "$CLAUDE_SETTINGS" > "$tmp"
     fi

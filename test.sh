@@ -1763,6 +1763,12 @@ printf '{"statusLine":{"type":"command","command":"mine.sh"}}\n' > "$SETTINGS"
 out=$("$CCS" statusline segments add cost 2>&1)
 assert_eq "somebody else's status line is not replaced" "mine.sh" "$(jq -r .statusLine.command "$SETTINGS")"
 assert_contains "it says how to turn ours on" "ccs statusline on" "$out"
+"$CCS" statusline on >/dev/null 2>&1
+printf '{"previous":' > "$TEST_CONFIG_DIR/.claude-provider/statusline-state.json"
+rc=0; out=$("$CCS" statusline segments add duration 2>&1) || rc=$?
+assert_eq "a record of the previous one that cannot be read stops it" "1" "$rc"
+assert_contains "and is named" "statusline-state.json" "$out"
+assert_eq "and stays as it is" '{"previous":' "$(cat "$TEST_CONFIG_DIR/.claude-provider/statusline-state.json")"
 sl_end
 
 printf '\033[1m[statusline: doctor]\033[0m\n'
