@@ -7856,7 +7856,7 @@ ram_threshold() {
 
 # `ccs ram [--json]`: reads and prints, nothing else. It must stay that way.
 cmd_ram() {
-    local json="" warn_free machine data
+    local json="" warn_free machine processes data
     case "${1:-}" in
         "")     ;;
         --json) json=1 ;;
@@ -7867,7 +7867,8 @@ cmd_ram() {
     warn_free=$(ram_threshold)
     machine=$(ram_machine) || machine=""
     [ -n "$machine" ] || machine="{}"
-    data=$(sessions_snapshot | jq -Rn --argjson machine "$machine" --arg warn "$warn_free" "$SESSIONS_JQ"'
+    processes=$(sessions_snapshot) || exit 1
+    data=$(printf '%s\n' "$processes" | jq -Rn --argjson machine "$machine" --arg warn "$warn_free" "$SESSIONS_JQ"'
         machine as $m
         | ($m.open | map(select(.alive == true) | {key: (.pid | tostring), value: .}) | from_entries) as $open
         # The nearest one above, itself left out
@@ -8000,7 +8001,8 @@ $(printf '%s\n' "$missing" | resume_tails "$RESUME_TAIL_MAX")"
         job=${job%/}
         jobs="$jobs ${job##*/}"
     done
-    open=$(sessions_snapshot | jq -Rnc "$SESSIONS_JQ"'machine | .open') || die "could not read the list of processes"
+    open=$(sessions_snapshot) || exit 1
+    open=$(printf '%s\n' "$open" | jq -Rnc "$SESSIONS_JQ"'machine | .open') || die "could not read the list of processes"
     # The open sessions first: a list can outgrow what an argument may hold
     printf '%s\n' "$open" "$records" | jq -sc --arg jobs "$jobs" --arg since "$SESSIONS_SINCE" --arg checked "$SESSIONS_CHECKED" '
         def version: . // "0" | tostring | split(".") | map(tonumber? // 0);

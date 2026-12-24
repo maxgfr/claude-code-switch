@@ -1932,8 +1932,9 @@ if [ -r /proc/self/stat ]; then
     assert_not_contains "Linux: other ticks, other process" "id-ticks" "$(ids)"
 fi
 : > "$SS/table"
-out=$("$CCS" ram 2>&1) || true
+rc=0; out=$("$CCS" ram 2>&1) || rc=$?
 assert_contains "a ps that answers nothing is an error, not an empty list" "cannot list the processes" "$out"
+assert_eq "with its exit status" "1" "$rc"
 ss_end
 
 printf '\033[1m[ram: memory of the machine]\033[0m\n'
@@ -2030,6 +2031,12 @@ assert_eq "its process is gone, its file still there" "interrupted|its process i
 ss_proc 9000001 1 1000 "01:00" claude
 assert_eq "open now" "" "$(rs_is $S2)"
 assert_contains "and not to be opened twice" "open in process 9000001" "$("$CCS" resume $S2 2>&1 || true)"
+: > "$SS/table"
+rc=0; out=$("$CCS" resume 2>&1) || rc=$?
+assert_eq "a ps that answers nothing does not make it a dead one" "1" "$rc"
+assert_not_contains "and nothing is listed" "claude --resume" "$out"
+assert_contains "nor opened" "cannot list the processes" "$("$CCS" resume $S2 2>&1 || true)"
+assert_not_contains "for lack of an answer" "Resuming" "$("$CCS" resume $S2 2>&1 || true)"
 ss_end
 
 printf '\033[1m[resume: unknown rather than a guess]\033[0m\n'
