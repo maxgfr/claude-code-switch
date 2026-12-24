@@ -1297,6 +1297,14 @@ assert_eq "allowed: the same, as -m text" "0" "$(pack_hook guard Bash 'git commi
 assert_eq "refused: a heredoc fed to a shell" "2" "$(pack_hook guard Bash 'sh <<EOF
 rm -rf ~
 EOF')"
+for c in 'bash -s' 'bash -euo pipefail' 'sudo bash -x' '/bin/bash -e'; do
+    assert_eq "refused: a heredoc fed to $c" "2" "$(pack_hook guard Bash "$c <<'EOF'
+rm -rf ~
+EOF")"
+done
+assert_eq "allowed: a heredoc that a script reads as its input" "0" "$(pack_hook guard Bash 'bash import.sh <<EOF
+rm -rf ~ is a line of the notes
+EOF')"
 assert_eq "refused: after the heredoc ends, commands count again" "2" "$(pack_hook guard Bash 'cat > f <<EOF
 x
 EOF

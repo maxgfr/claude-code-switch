@@ -4665,7 +4665,7 @@ strip_heredocs() {
                 dash = (h ~ /^<<-/)
                 gsub(/^<<-?[[:space:]]*|["\047]/, "", h)
                 pre = substr($0, 1, RSTART - 1)
-                if (pre !~ /(^|[;&|(`[:space:]])(sudo[[:space:]]+)?(ba|z|da|k)?sh[[:space:]]*$/) {
+                if (pre !~ /(^|[;&|(`[:space:]])(sudo[[:space:]]+)?([^;&|(`[:space:]]*\/)?(ba|z|da|k)?sh([[:space:]]+(-[^[:space:]]*|pipefail))*[[:space:]]*$/) {
                     delim = h; skip = 1
                 }
             }
