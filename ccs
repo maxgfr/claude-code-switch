@@ -2973,7 +2973,7 @@ EOF
         if [ "$state" = "on" ]; then
             on="$on $n"
         elif pack_is_on "$n"; then
-            doctor_warn "pack $n: $((total - ok)) of $total item(s) changed since — ccs pack status $n, then ccs pack on $n"
+            doctor_warn "pack $n: $((total - ok)) of $total item(s) not as this ccs sets them — ccs pack status $n, then ccs pack on $n"
         fi
     done
     if [ -n "$on" ]; then
@@ -4793,7 +4793,7 @@ full_path() {
 # rm -r on /, a folder at its top, the home directory or one of its main
 # folders, the folder the session is in or one above it
 check_rm() {
-    local rec="" a var
+    local rec="" a var part IFS
     for a; do
         case "$a" in
             --recursive) rec=1 ;;
@@ -4803,10 +4803,21 @@ check_rm() {
     done
     [ -n "$rec" ] || return 0
     for a; do
+        case "$a" in
+            -*|*'${'*) ;;
+            *'{'*,*'}'*)
+                # ~/{Documents,Desktop}: one target per word of the braces
+                var=${a#*'{'}
+                IFS=,
+                for part in ${var%%'}'*}; do
+                    check_rm -r "${a%%'{'*}${part}${var#*'}'}"
+                done
+                continue ;;
+        esac
         case "$a" in -*) continue ;; esac
         if full_path "$a"; then
             case "$path" in
-                ''|"$HOME"|"$HOME"/Documents|"$HOME"/Desktop|"$HOME"/Downloads|"$HOME"/Library|"$HOME"/Pictures|"$HOME"/Movies|"$HOME"/Music|"$HOME"/Videos)
+                ''|"$HOME"|"$HOME"/[Dd]ocuments|"$HOME"/[Dd]esktop|"$HOME"/[Dd]ownloads|"$HOME"/[Ll]ibrary|"$HOME"/[Pp]ictures|"$HOME"/[Mm]ovies|"$HOME"/[Mm]usic|"$HOME"/[Vv]ideos)
                     block "rm -r $a would wipe it" ;;
                 /*/*) ;;
                 *) block "rm -r $a would wipe it" ;;
@@ -4887,7 +4898,8 @@ check_env_read() {
 
 set -f
 # One segment per simple command: every separator becomes a newline. $(pwd) and
-# the root of the repository are the current folder as far as an rm goes.
+# the root of the repository are the current folder as far as an rm goes. A
+# line that ends in a backslash goes on; any other backslash (\rm) is dropped.
 # shellcheck disable=SC2020
 while IFS= read -r seg; do
     # shellcheck disable=SC2086  # word splitting is the point, globbing is off
@@ -4897,11 +4909,12 @@ while IFS= read -r seg; do
     while [ $# -gt 0 ]; do
         case "$1" in
             then|do|else|elif|if|while|until|'!'|'{'|*=*) shift ;;
-            sudo|command|exec|time|nohup|xargs|eval|env)
+            sudo|doas|command|exec|time|timeout|gtimeout|nice|nohup|xargs|eval|env)
                 [ "$1" != "env" ] || [ $# -gt 1 ] || break
                 shift
                 while [ $# -gt 0 ]; do
                     case "$1" in
+                        -u|-g|-I) shift; [ $# -eq 0 ] || shift ;;
                         -*|[0-9]*|'{}') shift ;;
                         *) break ;;
                     esac
@@ -4936,7 +4949,7 @@ while IFS= read -r seg; do
             check_env_read "$@" ;;
     esac
 done <<EOF
-$(printf '%s\n' "$cmd" | tr -d "\"'" \
+$(printf '%s\n' "$cmd" | sed -e ':a' -e '$!{' -e '/\\$/{' -e 'N' -e 's/\\\n/ /' -e 'ta' -e '}' -e '}' | tr -d "\"'\\\\" \
     | sed -e 's/\$(pwd)/$PWD/g' -e 's/\$(git rev-parse --show-toplevel)/$PWD/g' -e 's/`pwd`/$PWD/g' \
     | tr ';&|()`' '\n\n\n\n\n\n')
 EOF

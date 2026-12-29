@@ -1326,6 +1326,8 @@ assert_eq "not Bash: ignored" "0" "$(pack_hook guard Read 'cat ~/.ssh/id_rsa')"
 # What bypassPermissions used to ask about, and the bypass pack answers yes to:
 # guard is all that is left in front of it. The session is in ~/code/app.
 APP="$TEST_CONFIG_DIR/code/app"
+nl='
+'
 # shellcheck disable=SC2016  # the commands are data
 for c in 'rm -rf ~/Documents' 'rm -rf "$HOME/Desktop"/*' 'rm -rf ${HOME}/Library/' 'rm -rf ~/Documents/*/' \
          'rm -rf "$DIR"/*' 'rm -rf $DIR/' 'rm -rf "${DIR}"/*' 'rm -rf "$1"/*' 'rm -rf "$ROOT/usr"' \
@@ -1335,7 +1337,8 @@ for c in 'rm -rf ~/Documents' 'rm -rf "$HOME/Desktop"/*' 'rm -rf ${HOME}/Library
          'rm -rf ..' 'rm -rf ../../code' 'cd .. && rm -rf *' 'cd ~ && rm -rf Documents' 'cd / && rm -rf usr' \
          "bash -c 'rm -rf ~'" 'sh -ec "rm -rf /"' '/bin/zsh -lc "cd x; rm -rf ~"' 'bash -euo pipefail -c "rm -rf ~"' \
          'if true; then rm -rf ~; fi' 'for d in a; do rm -rf "$d"/*; done' '{ rm -rf ~; }' '! rm -rf ~' \
-         'eval "rm -rf ~"' 'env A=1 rm -rf ~' 'sudo -n rm -rf ~' 'ls | xargs -0 rm -rf ~' '(rm -rf ~)'; do
+         'eval "rm -rf ~"' 'env A=1 rm -rf ~' 'sudo -n rm -rf ~' 'sudo -u root rm -rf /' 'xargs -I X rm -rf ~' 'timeout 5 rm -rf ~' \
+         '\rm -rf ~' 'rm -rf ~/{Documents,x}' 'rm -rf {dist,~}' 'rm -rf ~/documents' "rm -rf dist \\${nl}  ~" "rm -rf ~ \\" 'ls | xargs -0 rm -rf ~' '(rm -rf ~)'; do
     assert_eq "refused: $c" "2" "$(pack_hook guard Bash "$c" "$APP")"
 done
 # shellcheck disable=SC2016  # the commands are data
@@ -1343,7 +1346,7 @@ for c in 'rm -rf dist' 'rm -rf dist/*' 'rm -rf ./a/*/*' 'cd dist && rm -rf *' 'c
          'rm -rf ../other' "rm -rf $APP/node_modules" "rm -rf ${APP}2" 'rm -rf ~/Documents/code/x/dist' \
          'rm -rf /tmp/build' 'rm -rf "${DIR:?}"/*' 'rm -rf "${DIR:-/tmp/x}"/*' 'rm -rf "$TMPDIR/build"' \
          'rm -rf "$DIR"' 'rm -rf "$DIR/$name"' 'cd "$DIR" && rm -rf a/*' 'cd "$X" && rm -rf ../dist' \
-         'rm -rf "$(git rev-parse --show-toplevel)/dist"' 'rm -rf "$(mktemp -d)"' 'rm -f *.log' 'rm -rf build 2>/dev/null' \
+         'rm -rf "$(git rev-parse --show-toplevel)/dist"' 'rm -rf "$(mktemp -d)"' 'rm -rf {dist,build}/*' 'rm -rf "${DIR}"/{a,b}' "rm -rf dist \\${nl}  build" 'git commit -m "then rm -rf ~"' 'rm -f *.log' 'rm -rf build 2>/dev/null' \
          'bash clean.sh rm -rf ~' 'echo then rm -rf ~' "bash -c 'rm -rf dist'" 'find . -name x | xargs rm -rf'; do
     assert_eq "allowed: $c" "0" "$(pack_hook guard Bash "$c" "$APP")"
 done
