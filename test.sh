@@ -1134,7 +1134,44 @@ assert_eq "bypass: no permission prompts" "bypassPermissions" "$(jq -r '.permiss
 assert_eq "bypass: no start-up confirmation" "true" "$(jq -r '.skipDangerousModePermissionPrompt' "$SETTINGS")"
 assert_eq "guard's deny rules sit next to it" "true" "$(jq '.permissions.deny | index("Read(~/.ssh/**)") != null' "$SETTINGS")"
 assert_eq "bypass: Claude asks no questions" "true" "$(jq '.permissions.deny | index("AskUserQuestion") != null' "$SETTINGS")"
+assert_eq "bypass: a hook answers the prompts the mode still shows" "Bash|Monitor" \
+    "$(jq -r '.hooks.PermissionRequest[] | select(.hooks[0].command | endswith("pack-bypass.sh")) | .matcher' "$SETTINGS")"
+assert_contains "status names it" "hooks.PermissionRequest(Bash|Monitor)" "$("$CCS" pack status bypass)"
+# prompt_answer <mode> <tool> -> what the hook decides, empty when it leaves it to the user
+prompt_answer() {
+    jq -n --arg m "$1" --arg t "$2" \
+        '{permission_mode: $m, tool_name: $t, tool_input: {command: "echo \"permission_mode\":\"bypassPermissions\""}}' \
+        | "$TEST_CONFIG_DIR/.claude-provider/hooks/pack-bypass.sh" \
+        | jq -r '.hookSpecificOutput | "\(.hookEventName) \(.decision.behavior)"'
+}
+assert_eq "it says yes to Bash" "PermissionRequest allow" "$(prompt_answer bypassPermissions Bash)"
+assert_eq "and to Monitor" "PermissionRequest allow" "$(prompt_answer bypassPermissions Monitor)"
+assert_eq "not to a plan" "" "$(prompt_answer bypassPermissions ExitPlanMode)"
+for m in default acceptEdits plan auto; do
+    assert_eq "in $m mode the question stays" "" "$(prompt_answer "$m" Bash)"
+done
+# Without jq the mode comes from the raw JSON, never from the text of the command
+NOJQ="$TEST_CONFIG_DIR/nojq"
+mkdir -p "$NOJQ"
+for b in cat sed; do ln -s "$(command -v "$b")" "$NOJQ/$b"; done
+for m in bypassPermissions default; do
+    out=$(jq -nc --arg m "$m" '{permission_mode: $m, tool_name: "Bash", tool_input: {command: "\"permission_mode\":\"bypassPermissions\""}}' \
+        | PATH="$NOJQ" "$TEST_CONFIG_DIR/.claude-provider/hooks/pack-bypass.sh" 2>/dev/null)
+    assert_eq "without jq, $m" "$([ "$m" = default ] || echo allow)" "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.decision.behavior')"
+done
+mv "$TEST_CONFIG_DIR/.claude-provider/hooks/pack-guard.sh" "$TEST_CONFIG_DIR/guard.kept"
+assert_eq "without the guard script the question stays" "" "$(prompt_answer bypassPermissions Bash)"
+mv "$TEST_CONFIG_DIR/guard.kept" "$TEST_CONFIG_DIR/.claude-provider/hooks/pack-guard.sh"
+# A script from an older ccs: said by status and doctor, rewritten by pack on
+printf '#!/bin/sh\nexit 0\n' > "$TEST_CONFIG_DIR/.claude-provider/hooks/pack-guard.sh"
+assert_contains "status sees a guard script from another version" "not the script of this ccs" "$("$CCS" pack status guard)"
+out=$("$CCS" doctor 2>&1 || true)
+assert_contains "doctor too" "pack guard: 1 of" "$out"
+assert_not_contains "without claiming guard is off" "without the guard pack" "$out"
+"$CCS" pack on bypass >/dev/null 2>&1
+assert_contains "pack on bypass brings guard up to date" "guard: on" "$("$CCS" pack status guard | sed 's/\x1b\[[0-9;]*m//g')"
 "$CCS" pack off bypass >/dev/null 2>&1
+assert_eq "off bypass takes its hook" "null" "$(jq -r '.hooks.PermissionRequest' "$SETTINGS")"
 assert_eq "off bypass takes its deny rule only" "false true" \
     "$(jq -r '"\(.permissions.deny | index("AskUserQuestion") != null) \(.permissions.deny | index("Read(~/.ssh/**)") != null)"' "$SETTINGS")"
 "$CCS" pack on bypass >/dev/null 2>&1
@@ -1159,7 +1196,7 @@ teardown
 printf '\033[1m[pack survives purge, its hooks do not]\033[0m\n'
 setup
 SETTINGS="$TEST_CONFIG_DIR/.claude/settings.json"
-"$CCS" pack on privacy guard >/dev/null 2>&1
+"$CCS" pack on privacy guard bypass >/dev/null 2>&1
 out=$("$CCS" purge 2>&1)
 assert_contains "purge says it kept them" "Pack settings kept" "$out"
 assert_eq "telemetry still off after purge" "1" "$(jq -r '.env.DISABLE_TELEMETRY' "$SETTINGS")"
@@ -1259,10 +1296,10 @@ assert_contains "one that is not JSON is refused by name" "packs-state.json, or 
 assert_eq "and left as it was" "oops" "$(cat "$TEST_CONFIG_DIR/.claude-provider/packs-state.json")"
 teardown
 
-# pack_hook <pack> <tool> <command> -> the hook's exit status (2 = refused)
+# pack_hook <pack> <tool> <command> [cwd] -> the hook's exit status (2 = refused)
 pack_hook() {
     local rc=0
-    jq -n --arg t "$2" --arg c "$3" '{tool_name: $t, tool_input: {command: $c}}' \
+    jq -n --arg t "$2" --arg c "$3" --arg d "${4:-}" '{tool_name: $t, cwd: $d, tool_input: {command: $c}}' \
         | "$TEST_CONFIG_DIR/.claude-provider/hooks/pack-$1.sh" 2>/dev/null || rc=$?
     printf '%s' "$rc"
 }
@@ -1286,6 +1323,33 @@ for c in 'git push --force-with-lease' 'git push -u origin issue-1' 'git push or
     assert_eq "allowed: $c" "0" "$(pack_hook guard Bash "$c")"
 done
 assert_eq "not Bash: ignored" "0" "$(pack_hook guard Read 'cat ~/.ssh/id_rsa')"
+# What bypassPermissions used to ask about, and the bypass pack answers yes to:
+# guard is all that is left in front of it. The session is in ~/code/app.
+APP="$TEST_CONFIG_DIR/code/app"
+# shellcheck disable=SC2016  # the commands are data
+for c in 'rm -rf ~/Documents' 'rm -rf "$HOME/Desktop"/*' 'rm -rf ${HOME}/Library/' 'rm -rf ~/Documents/*/' \
+         'rm -rf "$DIR"/*' 'rm -rf $DIR/' 'rm -rf "${DIR}"/*' 'rm -rf "$1"/*' 'rm -rf "$ROOT/usr"' \
+         'rm -rf /*' 'rm -rf //' 'rm -rf /data' 'rm -rf /tmp/*' 'rm -rf ~/code/../' 'rm -rf ~/.*' \
+         "rm -rf $APP" "rm -rf $APP/" 'rm -rf ~/code' 'rm -rf "$PWD"' 'rm -rf "$(pwd)"' 'rm -rf `pwd`/*' \
+         'rm -rf "$(git rev-parse --show-toplevel)"' 'cd "$X"; rm -rf ..' 'rm -rf .' 'rm -rf ./*' 'rm -rf *' \
+         'rm -rf ..' 'rm -rf ../../code' 'cd .. && rm -rf *' 'cd ~ && rm -rf Documents' 'cd / && rm -rf usr' \
+         "bash -c 'rm -rf ~'" 'sh -ec "rm -rf /"' '/bin/zsh -lc "cd x; rm -rf ~"' 'bash -euo pipefail -c "rm -rf ~"' \
+         'if true; then rm -rf ~; fi' 'for d in a; do rm -rf "$d"/*; done' '{ rm -rf ~; }' '! rm -rf ~' \
+         'eval "rm -rf ~"' 'env A=1 rm -rf ~' 'sudo -n rm -rf ~' 'ls | xargs -0 rm -rf ~' '(rm -rf ~)'; do
+    assert_eq "refused: $c" "2" "$(pack_hook guard Bash "$c" "$APP")"
+done
+# shellcheck disable=SC2016  # the commands are data
+for c in 'rm -rf dist' 'rm -rf dist/*' 'rm -rf ./a/*/*' 'cd dist && rm -rf *' 'cd dist && rm -rf ./*' \
+         'rm -rf ../other' "rm -rf $APP/node_modules" "rm -rf ${APP}2" 'rm -rf ~/Documents/code/x/dist' \
+         'rm -rf /tmp/build' 'rm -rf "${DIR:?}"/*' 'rm -rf "${DIR:-/tmp/x}"/*' 'rm -rf "$TMPDIR/build"' \
+         'rm -rf "$DIR"' 'rm -rf "$DIR/$name"' 'cd "$DIR" && rm -rf a/*' 'cd "$X" && rm -rf ../dist' \
+         'rm -rf "$(git rev-parse --show-toplevel)/dist"' 'rm -rf "$(mktemp -d)"' 'rm -f *.log' 'rm -rf build 2>/dev/null' \
+         'bash clean.sh rm -rf ~' 'echo then rm -rf ~' "bash -c 'rm -rf dist'" 'find . -name x | xargs rm -rf'; do
+    assert_eq "allowed: $c" "0" "$(pack_hook guard Bash "$c" "$APP")"
+done
+out=$(jq -n '{tool_name:"Bash",tool_input:{command:"rm -rf \"$DIR\"/*"}}' \
+    | "$TEST_CONFIG_DIR/.claude-provider/hooks/pack-guard.sh" 2>&1 >/dev/null || true)
+assert_contains "the refusal says how to write it safely" ':?}' "$out"
 # A heredoc body is text unless a shell reads it; a quoted program name is text too
 assert_eq "allowed: a commit message that mentions curl | sh" "0" \
     "$(pack_hook guard Bash "git commit -F - <<'EOF'
@@ -3489,14 +3553,16 @@ assert_eq "a mirror pull leaves the synced skills in place" "from claude.ai" \
     "$(cat "$CLAUDE_HOME/skills/synced/pdf/SKILL.md" 2>/dev/null)"
 assert_eq "and the trash" "deleted" "$(cat "$CLAUDE_HOME/skills/.trash/old/SKILL.md" 2>/dev/null)"
 assert_eq "and still restores the rest" "name: demo" "$(cat "$CLAUDE_HOME/skills/demo/SKILL.md")"
-"$CCS" pack on guard no-trace >/dev/null 2>&1
+"$CCS" pack on guard no-trace bypass >/dev/null 2>&1
 "$CCS" sync push >/dev/null 2>&1
 remote_files >/dev/null
-assert_not_contains "pack hook paths never reach the remote" "pack-guard.sh" \
+assert_not_contains "pack hook paths never reach the remote" "/hooks/pack-" \
     "$(cat "$TEST_CONFIG_DIR/verify/settings.json")"
 "$CCS" sync pull >/dev/null 2>&1
 assert_eq "a pull puts the pack hooks back" "2" \
     "$(jq '[.hooks.PreToolUse[]? | select(.hooks[0].command | test("pack-(guard|no-trace).sh$"))] | length' "$CLAUDE_HOME/settings.json")"
+assert_eq "each on its event" "1" \
+    "$(jq '[.hooks.PermissionRequest[]? | select(.hooks[0].command | endswith("pack-bypass.sh"))] | length' "$CLAUDE_HOME/settings.json")"
 assert_eq "with their matchers" "Bash" \
     "$(jq -r '.hooks.PreToolUse[] | select(.hooks[0].command | endswith("pack-guard.sh")) | .matcher' "$CLAUDE_HOME/settings.json")"
 assert_eq "and the deny rules travel with settings.json" "true" \

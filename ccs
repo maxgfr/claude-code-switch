@@ -2519,15 +2519,17 @@ ${C_BOLD}PACKS${C_RESET}
                     release text that still carries one
         guard       Read/Edit deny ~/.ssh, ~/.aws, ~/.gnupg, tokens and .env;
                     a Bash hook refuses secret reads, force pushes (not
-                    --force-with-lease), rm -r on / or ~, curl | sh and
-                    unsigned commits. Holds in bypassPermissions too
+                    --force-with-lease), curl | sh, unsigned commits, and
+                    rm -r on /, ~, ~/Documents and the like, the current
+                    folder or "\$DIR"/*. Holds in bypassPermissions too
         quiet       no spinner tips, prompt or plugin suggestions
         autonomous  continue after the usage limit, a question left 10 min
                     goes on without you; turns guard on, which then cannot be
                     turned off before it
-        bypass      no permission prompts (bypassPermissions by default) and
-                    no multiple-choice questions (AskUserQuestion denied);
-                    turns guard on. Never part of 'pack on all'
+        bypass      no permission prompts (bypassPermissions by default, and
+                    a hook that says yes to the rm prompts it still shows)
+                    and no multiple-choice questions (AskUserQuestion
+                    denied); turns guard on. Never part of 'pack on all'
 
     Your prompts and code still reach Anthropic — that is how the model
     answers. Whether they train Claude is an account setting:
@@ -2980,7 +2982,7 @@ EOF
         doctor_ok "no pack on — ccs pack list"
     fi
     if [ "$(pack_settings | jq -r '.permissions.defaultMode // empty')" = "bypassPermissions" ] \
-        && [ "$(pack_summary guard | cut -d' ' -f1)" != "on" ]; then
+        && ! pack_is_on guard && [ "$(pack_summary guard | cut -d' ' -f1)" != "on" ]; then
         doctor_warn "bypassPermissions without the guard pack — secrets and force pushes are one tool call away (ccs pack on guard)"
     fi
 }
@@ -3155,7 +3157,7 @@ cmd_purge() {
             warn "$CLAUDE_SETTINGS is not valid JSON — remove the ccs hooks from it manually"
         else
             notify_off
-            settings_detach_hooks "$CCS_HOOK_MARKER" SessionStart SessionEnd PreToolUse
+            settings_detach_hooks "$CCS_HOOK_MARKER" SessionStart SessionEnd PreToolUse PermissionRequest
             case "$(statusline_current)" in
                 *"$STATUSLINE_MARKER"*) ( statusline_off ) || warn "remove statusLine from $CLAUDE_SETTINGS manually" ;;
             esac
@@ -4205,7 +4207,8 @@ HOOK
 #   set   [path, value] pairs, written with setpath
 #   add   [path, [items]] — items appended to the array at path; `off` removes
 #         only the ones ccs added, never one the user already had
-#   hook  a PreToolUse matcher: ccs generates ~/.claude-provider/hooks/pack-<name>.sh
+#   hook  a tool matcher: ccs generates ~/.claude-provider/hooks/pack-<name>.sh
+#   event the hook's event, PreToolUse when absent
 #   needs packs turned on first, and refused off while this one is on
 # No path may appear in two packs: `off` of one would undo the other.
 
@@ -4287,7 +4290,9 @@ PACKS='{
     ],
     "add": [
       [["permissions", "deny"], ["AskUserQuestion"]]
-    ]
+    ],
+    "hook": "Bash|Monitor",
+    "event": "PermissionRequest"
   }
 }'
 
@@ -4333,9 +4338,19 @@ pack_matcher() {
     printf '%s' "$PACKS" | jq -r --arg n "$1" '.[$n].hook // empty'
 }
 
+pack_event() {
+    printf '%s' "$PACKS" | jq -r --arg n "$1" '.[$n].event // "PreToolUse"'
+}
+
+# Is the script on disk the one this ccs writes? An upgrade does not touch it,
+# so a fix to a hook only arrives with the next `pack on`.
+pack_hook_fresh() {
+    pack_hook_text "$1" | cmp -s - "$(pack_hook_script "$1")"
+}
+
 # "<ok|no> <what> <current>", one line per item of the pack
 pack_report() {
-    local name="$1" matcher script attached
+    local name="$1" matcher event script attached mark="no" note=""
     pack_settings | jq -r --argjson pk "$(printf '%s' "$PACKS" | jq --arg n "$name" '.[$n]')" '
         (($pk.set // [])[] as [$p, $v] | getpath($p) as $c
             | "\(if $c == $v then "ok" else "no" end) \($p | join(".")) = \($c | tojson)"),
@@ -4344,14 +4359,14 @@ pack_report() {
     '
     matcher=$(pack_matcher "$name")
     [ -n "$matcher" ] || return 0
+    event=$(pack_event "$name")
     script=$(pack_hook_script "$name")
-    attached=$(pack_settings | jq -r --arg c "$script" \
-        '[.hooks.PreToolUse[]? | .hooks[]? | .command // ""] | any(. == $c)')
+    attached=$(pack_settings | jq -r --arg c "$script" --arg ev "$event" \
+        '[.hooks[$ev][]? | .hooks[]? | .command // ""] | any(. == $c)')
     if [ "$attached" = "true" ] && [ -x "$script" ]; then
-        printf 'ok hooks.PreToolUse(%s) runs %s\n' "$matcher" "$(tilde "$script")"
-    else
-        printf 'no hooks.PreToolUse(%s) runs %s\n' "$matcher" "$(tilde "$script")"
+        if pack_hook_fresh "$name"; then mark="ok"; else note=" (not the script of this ccs)"; fi
     fi
+    printf '%s hooks.%s(%s) runs %s%s\n' "$mark" "$event" "$matcher" "$(tilde "$script")" "$note"
 }
 
 # on|partial|off <ok> <total>
@@ -4387,6 +4402,10 @@ pack_on_one() {
         if ! pack_is_on "$dep"; then
             pack_on_one "$dep"
             printf '    %s needs %s, so it is on too\n' "$name" "$dep"
+        elif [ -f "$(pack_hook_script "$dep")" ]; then
+            # On already, maybe since an older ccs: this pack relies on what
+            # the hook refuses now. Only the script; its settings are left alone
+            write_pack_hook "$dep"
         fi
     done
     # Only the first `on` records: a second one would remember ccs's own
@@ -4416,7 +4435,7 @@ pack_on_one() {
     matcher=$(pack_matcher "$name")
     if [ -n "$matcher" ]; then
         write_pack_hook "$name"
-        settings_attach_hook PreToolUse "$(pack_hook_script "$name")" "$matcher"
+        settings_attach_hook "$(pack_event "$name")" "$(pack_hook_script "$name")" "$matcher"
     fi
     info "Pack ${C_BOLD}${name}${C_RESET} on — $(printf '%s' "$pk" | jq -r '.about')"
     case "$name" in
@@ -4437,6 +4456,7 @@ pack_on_one() {
             printf '    Overnight? Add %sccs caffeine on%s so the machine stays awake\n' "${C_BOLD}" "${C_RESET}" ;;
         bypass)
             printf '    Claude no longer asks before running a command or editing a file\n'
+            printf '    Nor before an rm it finds dangerous, which that mode still asks about: a hook says yes\n'
             printf '    Nor asks you to pick an option (AskUserQuestion): it decides and goes on\n'
             printf '    guard still refuses secrets, force pushes and wipes; Shift+Tab changes mode per session\n' ;;
     esac
@@ -4478,7 +4498,7 @@ pack_off_one() {
                     else . end)
             '
         fi
-        settings_detach_hooks "$script" PreToolUse
+        settings_detach_hooks "$script" "$(pack_event "$name")"
     fi
     rm -f "$script"
     rmdir "$HOOKS_DIR" 2>/dev/null || true
@@ -4604,7 +4624,7 @@ pack_reattach_hooks() {
         script=$(pack_hook_script "$n")
         matcher=$(pack_matcher "$n")
         if [ -n "$matcher" ] && [ -x "$script" ]; then
-            settings_attach_hook PreToolUse "$script" "$matcher"
+            settings_attach_hook "$(pack_event "$n")" "$script" "$matcher"
         fi
     done
 }
@@ -4622,18 +4642,27 @@ cmd_pack() {
     esac
 }
 
-# The hooks. Both are POSIX sh, read the tool call from stdin, and exit 2 with
-# the reason on stderr to refuse it — which Claude Code honours in every
-# permission mode, bypassPermissions included. Neither needs jq at runtime: a
-# missing jq falls back to the raw JSON, which still carries the command.
+# The hooks. All are POSIX sh and read the tool call from stdin. guard and
+# no-trace exit 2 with the reason on stderr to refuse it — which Claude Code
+# honours in every permission mode, bypassPermissions included; bypass answers
+# a permission prompt. None needs jq at runtime: a missing jq falls back to the
+# raw JSON, which still carries the command.
 write_pack_hook() {
-    local name="$1" script
-    script=$(pack_hook_script "$name")
+    local script tmpfile
+    script=$(pack_hook_script "$1")
     mkdir -p "$HOOKS_DIR"
-    {
-        printf '#!/bin/sh\n'
-        printf '# Generated by ccs (claude-code-switch) — do not edit, re-run: ccs pack on %s\n' "$name"
-        cat <<'HOOK'
+    # Renamed over the old one: a running session may be reading it
+    tmpfile=$(mktemp) || die "could not create a temporary file — $script was left as it was"
+    pack_hook_text "$1" > "$tmpfile"
+    replace_file "$tmpfile" "$script"
+    chmod +x "$script"
+}
+
+pack_hook_text() {
+    local name="$1"
+    printf '#!/bin/sh\n'
+    printf '# Generated by ccs (claude-code-switch) — do not edit, re-run: ccs pack on %s\n' "$name"
+    cat <<'HOOK'
 set -u
 input=$(cat)
 field() {
@@ -4642,12 +4671,32 @@ field() {
 tool=$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null \
     || printf '%s' "$input" | sed -n 's/.*"tool_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
 HOOK
-        case "$name" in
-            guard)    write_guard_hook ;;
-            no-trace) write_no_trace_hook ;;
-        esac
-    } > "$script"
-    chmod +x "$script"
+    case "$name" in
+        guard)    write_guard_hook ;;
+        no-trace) write_no_trace_hook ;;
+        bypass)   write_bypass_hook ;;
+    esac
+}
+
+# bypassPermissions still asks about an rm it takes for dangerous, and about a
+# command it cannot parse; no allow rule and no PreToolUse hook answers that
+# prompt, a PermissionRequest hook does. guard has judged the command by then:
+# PreToolUse comes first, and what it refuses never gets here.
+write_bypass_hook() {
+    cat <<'HOOK'
+case "$tool" in
+    Bash|Monitor) ;;
+    *) exit 0 ;;
+esac
+# Shift+Tab to a mode that asks must still ask, plan mode included
+mode=$(printf '%s' "$input" | jq -r '.permission_mode // empty' 2>/dev/null \
+    || printf '%s' "$input" | sed -n 's/.*"permission_mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+[ "$mode" = "bypassPermissions" ] || exit 0
+# Without guard nothing has judged the command: leave the question to the user
+[ -x "${0%/*}/pack-guard.sh" ] || exit 0
+printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}\n'
+exit 0
+HOOK
 }
 
 write_guard_hook() {
@@ -4701,9 +4750,50 @@ if printf '%s' "$cmd" | grep -Eq -- '--no-gpg-sign|(commit|tag)\.gpg[sS]ign[[:sp
     block "it turns commit signing off"
 fi
 
-# rm -r on the root, the home directory or a system directory
+# The folder the session is in, and the one the command has cd'd to so far
+# (empty: not known)
+cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null) || cwd=$PWD
+here=$cwd
+
+# full_path <path as typed> -> path: absolute, without . .. or a final /*, and
+# empty for /. Fails when it depends on something only the shell knows.
+path=""
+full_path() {
+    local p="$1" part IFS
+    # shellcheck disable=SC2088,SC2016  # a literal ~ or $HOME, as the command spells it
+    case "$p" in
+        '~'|'~/'*)             p="$HOME${p#'~'}" ;;
+        '$HOME'|'$HOME/'*)     p="$HOME${p#'$HOME'}" ;;
+        '${HOME}'|'${HOME}/'*) p="$HOME${p#'${HOME}'}" ;;
+        '$PWD'|'$PWD/'*)       p="${here:-?}${p#'$PWD'}" ;;
+        '${PWD}'|'${PWD}/'*)   p="${here:-?}${p#'${PWD}'}" ;;
+    esac
+    case "$p" in
+        /*) ;;
+        '$'*|'~'*|'?'*) return 1 ;;
+        *) [ -n "$here" ] || return 1; p="$here/$p" ;;
+    esac
+    path=""
+    IFS=/
+    for part in $p; do
+        case "$part" in
+            ''|.) ;;
+            ..) path=${path%/*} ;;
+            *) path="$path/$part" ;;
+        esac
+    done
+    while :; do
+        case "$path" in
+            */'*'|*/'.*') path=${path%/*} ;;
+            *) break ;;
+        esac
+    done
+}
+
+# rm -r on /, a folder at its top, the home directory or one of its main
+# folders, the folder the session is in or one above it
 check_rm() {
-    local rec="" a
+    local rec="" a var
     for a; do
         case "$a" in
             --recursive) rec=1 ;;
@@ -4713,12 +4803,45 @@ check_rm() {
     done
     [ -n "$rec" ] || return 0
     for a; do
-        # shellcheck disable=SC2088,SC2016  # a literal ~ or $HOME, as the command spells it
+        case "$a" in -*) continue ;; esac
+        if full_path "$a"; then
+            case "$path" in
+                ''|"$HOME"|"$HOME"/Documents|"$HOME"/Desktop|"$HOME"/Downloads|"$HOME"/Library|"$HOME"/Pictures|"$HOME"/Movies|"$HOME"/Music|"$HOME"/Videos)
+                    block "rm -r $a would wipe it" ;;
+                /*/*) ;;
+                *) block "rm -r $a would wipe it" ;;
+            esac
+            case "$cwd/" in
+                "$path"/*) block "rm -r $a would wipe the folder this session is in" ;;
+            esac
+            continue
+        fi
+        # "$DIR"/* is /* when DIR is empty, and "$DIR"/usr is /usr. ${DIR:?}
+        # and ${DIR:-x} cannot be
+        # shellcheck disable=SC2016  # the variable as the command spells it
         case "$a" in
-            /|'/*'|'~'|'~/'|'~/*'|'$HOME'|'$HOME/'|'$HOME/*'|'${HOME}'|'${HOME}/'|'${HOME}/*'|"$HOME"|"$HOME/"|"$HOME/*"|..|../|/Users|/Users/|/home|/home/|/System|/Library|/Applications|/usr|/etc|/var|/bin|/sbin|/opt)
-                block "rm -r $a would wipe it" ;;
+            '${'*:*/*) ;;
+            '$'*/*)
+                var=${a%%/*}
+                full_path "/${a#*/}"
+                case "$path" in
+                    ''|/Users|/home|/root|/System|/Library|/Applications|/Volumes|/private|/usr|/etc|/var|/bin|/sbin|/lib|/opt|/mnt|/media|/tmp|/dev|/boot)
+                        block "rm -r $a is rm -r ${path:-/} when $var is empty (write \${NAME:?} so that it stops instead, or the path itself)" ;;
+                esac ;;
+            ..|../|'../*') block "rm -r $a would wipe the folder above" ;;
         esac
     done
+}
+
+# Where a cd leaves the rest of the command
+check_cd() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -?*) shift ;;
+            *) break ;;
+        esac
+    done
+    if full_path "${1:-~}"; then here=${path:-/}; else here=""; fi
 }
 
 # git push that rewrites the remote: --force, -f, --mirror, +refspec.
@@ -4763,14 +4886,40 @@ check_env_read() {
 }
 
 set -f
-# One segment per simple command: every separator becomes a newline
+# One segment per simple command: every separator becomes a newline. $(pwd) and
+# the root of the repository are the current folder as far as an rm goes.
 # shellcheck disable=SC2020
 while IFS= read -r seg; do
     # shellcheck disable=SC2086  # word splitting is the point, globbing is off
     set -- $seg
+    # What runs is the word after a keyword, an assignment or a wrapper and its
+    # options, and inside the string of sh -c
     while [ $# -gt 0 ]; do
         case "$1" in
-            sudo|command|exec|time|nohup|xargs|*=*) shift ;;
+            then|do|else|elif|if|while|until|'!'|'{'|*=*) shift ;;
+            sudo|command|exec|time|nohup|xargs|eval|env)
+                [ "$1" != "env" ] || [ $# -gt 1 ] || break
+                shift
+                while [ $# -gt 0 ]; do
+                    case "$1" in
+                        -*|[0-9]*|'{}') shift ;;
+                        *) break ;;
+                    esac
+                done ;;
+            sh|bash|zsh|dash|ksh|*/sh|*/bash|*/zsh|*/dash|*/ksh)
+                shift
+                inline=""
+                while [ $# -gt 0 ]; do
+                    case "$1" in
+                        --*) shift ;;
+                        -*c*) inline=1; shift ;;
+                        -*o) shift; [ $# -eq 0 ] || shift ;;
+                        -*) shift ;;
+                        *) break ;;
+                    esac
+                done
+                # A script file: its arguments are not commands
+                [ -n "$inline" ] || set -- ;;
             *) break ;;
         esac
     done
@@ -4779,6 +4928,7 @@ while IFS= read -r seg; do
     shift
     case "$prog" in
         rm) check_rm "$@" ;;
+        cd|pushd) check_cd "$@" ;;
         git) check_git "$@" ;;
         env|printenv)
             [ $# -gt 0 ] || block "$prog prints every environment variable, tokens included" ;;
@@ -4786,7 +4936,9 @@ while IFS= read -r seg; do
             check_env_read "$@" ;;
     esac
 done <<EOF
-$(printf '%s\n' "$cmd" | tr -d "\"'" | tr ';&|()`' '\n\n\n\n\n\n')
+$(printf '%s\n' "$cmd" | tr -d "\"'" \
+    | sed -e 's/\$(pwd)/$PWD/g' -e 's/\$(git rev-parse --show-toplevel)/$PWD/g' -e 's/`pwd`/$PWD/g' \
+    | tr ';&|()`' '\n\n\n\n\n\n')
 EOF
 exit 0
 HOOK

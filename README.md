@@ -805,8 +805,14 @@ and `PreToolUse` hooks apply in every permission mode:
 - **A Bash hook** that refuses: commands naming those credential stores, the macOS keychain
   (`security find-*-password`), printing every environment variable (`env`, `printenv`), reading a
   `.env` file (templates and redirect targets are fine), `git push --force` / `-f` / `--mirror` /
-  `+refspec` (`--force-with-lease` is allowed), `rm -r` on `/`, `~`, `$HOME` or a system
-  directory, `curl … | sh`, and `--no-gpg-sign` / `commit.gpgsign=false`.
+  `+refspec` (`--force-with-lease` is allowed), `curl … | sh`, `--no-gpg-sign` /
+  `commit.gpgsign=false`, and `rm -r` on what cannot be lost: `/` and any folder at its top, `~`,
+  `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Library`, `~/Pictures`, `~/Movies`, `~/Music`,
+  `~/Videos`, the folder the session is in and those above it, and `"$DIR"/*`, which is `/*` when
+  `DIR` is empty (`"${DIR:?}"/*` is allowed). It follows `cd`, and looks inside `bash -c '…'`.
+
+The hook is a script written by `ccs pack on`, so a new version of ccs does not change it by itself:
+`ccs doctor` says when it is not the one of your ccs, and `ccs pack on guard` rewrites it.
 
 A hook is a guard rail against accidents, not a sandbox against an adversary: a command built to
 dodge a pattern can. For hard isolation, Claude Code's own `sandbox` settings are the tool.
@@ -828,7 +834,16 @@ plugin (`cc-plugin-you-should-know@builtin`) off.
 
 Claude stops asking before it runs a command or edits a file: `permissions.defaultMode="bypassPermissions"`
 makes every session start in that mode, and `skipDangerousModePermissionPrompt=true` skips the
-confirmation Claude Code shows when it does. A deny rule on `AskUserQuestion` removes the other
+confirmation Claude Code shows when it does.
+
+That mode still asks about one thing: an `rm` it takes for dangerous (`rm -rf logs/*/`), or a command it
+cannot parse well enough to rule one out. No allow rule answers that prompt, so a `PermissionRequest`
+hook does, for `Bash` and `Monitor`, in `bypassPermissions` only — any other mode still asks, and so
+does the approval of a plan. What `guard` refuses never gets that far. An `rm -rf` it does not refuse
+runs unasked: keep a backup. (Claude Code's own `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`
+has no effect next to the deny rules of `guard`.)
+
+A deny rule on `AskUserQuestion` removes the other
 thing that waits on you — the multiple-choice question Claude asks mid-task, which no permission
 mode covers — so Claude picks for itself and goes on. Nothing asks any more, so it **needs `guard`**, like
 `autonomous`: the deny rules and the Bash hook still refuse secrets, force pushes and wipes in that
