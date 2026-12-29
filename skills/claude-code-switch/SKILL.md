@@ -123,13 +123,15 @@ apply to claude sessions started afterwards, not the current one.
 |------|--------|
 | `privacy` | No telemetry, error reports, `/bug`, feedback survey or drafts, Remote Control, session mirroring, mobile push. Auto-updater stays on |
 | `no-trace` | No Claude attribution in commits or PRs, plus a hook refusing to publish one (git, gh, glab, MCP tools) |
-| `guard` | Read/Edit deny credential stores and `.env`; a Bash hook refuses secret reads, force pushes, `rm -r` on `/`, `~`, `~/Documents` and the like, the current folder or `"$DIR"/*`, `curl \| sh`, unsigned commits — in `bypassPermissions` too |
+| `guard` | Read/Edit deny credential stores and `.env`; a hook on Bash and Monitor refuses secret reads, force pushes, `rm -r` on `/`, `~`, `~/Documents` and the like, the current folder or `"$DIR"/*`, `curl \| sh`, unsigned commits — in `bypassPermissions` too |
 | `quiet` | No spinner tips, prompt or plugin suggestions |
 | `autonomous` | Continue after the usage limit, a question left 10 min goes on; turns `guard` on |
-| `bypass` | No permission prompts (`bypassPermissions` by default, plus a hook that says yes to the `rm` prompts it still shows), `AskUserQuestion` denied; turns `guard` on; never part of `all` |
+| `bypass` | No permission prompts (`bypassPermissions` by default, plus a hook that says yes to the `rm` prompts it still shows), `AskUserQuestion` and `EnterPlanMode` denied; turns `guard` on; never part of `all` |
 
 - `autonomous` and `bypass` change how the user's sessions behave — require explicit authorization
-  for either, including `autonomous` via `ccs pack on all`. `pack off guard` is refused while one of them is on.
+  for either, including `autonomous` via `ccs pack on all`.
+- `ccs pack off guard` works while they are on and leaves them on: then nothing asks and nothing is
+  refused. Only on the user's explicit request, never to get past a refusal. `ccs pack on guard` brings it back.
 - Do not hand-edit a key a pack owns in `~/.claude/settings.json`; `ccs doctor`
   reports the drift, `ccs pack on <pack>` re-applies, `ccs pack off` reverts.
 - Whether chats train Claude is an account setting, not a pack:
@@ -138,7 +140,7 @@ apply to claude sessions started afterwards, not the current one.
 ### When a pack refuses you
 
 - `ccs guard: blocked — …` is the user's guard rail. Do not rephrase the command
-  to slip past it. Use the safe form it names (`--force-with-lease`, `"${DIR:?}"/*`), or stop
+  to slip past it. Use the safe form it names (`--force-with-lease`, `"${DIR:?}"/*`, `cut -d= -f1 .env`), or stop
   and ask the user to run it themselves.
 - `ccs no-trace: blocked — …` means the text carries a Claude attribution.
   Remove it — trailer, footer, session link — and retry.

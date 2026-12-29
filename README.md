@@ -785,13 +785,14 @@ The settings are the reliable part — Claude Code then never writes an attribut
 A `PreToolUse` hook is the safety net for everything the settings do not cover — a model that
 writes one anyway, an instruction in a skill, a template. It refuses, before it runs:
 
-- a `git commit|tag|notes|merge` or `gh|glab pr|issue|release|api|…` command whose text — or the
-  file it reads its message from (`-F`, `--file`, `--body-file`) — carries `Co-Authored-By: Claude`,
+- a `git commit|tag|notes|merge` or `gh|glab pr create|edit|comment…`, `issue`, `release`, `api -f`
+  command, in `Bash` or `Monitor`, whose text — or the file it reads its message from (`-F`, `--file`,
+  `--body-file`) — carries `Co-Authored-By: Claude`,
   `noreply@anthropic.com`, "Generated with Claude Code", a claude.ai session link or `Claude-Session:`;
 - any MCP tool call (a GitHub or Gmail connector) whose input carries one.
 
 Claude gets the reason and rewrites the text. Searching for those strings (`grep`, `git log`) is not
-publishing and is never refused.
+publishing and is never refused, not even next to a `gh pr list` or a `git commit` in the same command.
 
 ### guard
 
@@ -802,14 +803,24 @@ and `PreToolUse` hooks apply in every permission mode:
   `Read` of `~/.config/gh`, `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.netrc`,
   `~/.npmrc`, `~/.pypirc`, `~/.claude/.credentials.json`, and every `.env` / `.env.*` (templates
   included — `cat .env.example` still works through Bash).
-- **A Bash hook** that refuses: commands naming those credential stores, the macOS keychain
-  (`security find-*-password`), printing every environment variable (`env`, `printenv`), reading a
-  `.env` file (templates and redirect targets are fine), `git push --force` / `-f` / `--mirror` /
-  `+refspec` (`--force-with-lease` is allowed), `curl … | sh`, `--no-gpg-sign` /
+- **A hook on `Bash` and `Monitor`** that refuses: reading, copying or writing to those credential
+  stores in a home folder, the macOS keychain (`security find-*-password`), printing every environment
+  variable (`env`, `printenv`), reading a `.env` file, `git push --force` / `-f` / `--mirror` /
+  `+refspec` (`--force-with-lease` is allowed), `curl … | sh` and `sh -c "$(curl …)"`, `--no-gpg-sign` /
   `commit.gpgsign=false`, and `rm -r` on what cannot be lost: `/` and any folder at its top, `~`,
   `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Library`, `~/Pictures`, `~/Movies`, `~/Music`,
   `~/Videos`, the folder the session is in and those above it, and `"$DIR"/*`, which is `/*` when
-  `DIR` is empty (`"${DIR:?}"/*` is allowed). It follows `cd`, and looks inside `bash -c '…'`.
+  `DIR` is empty (`"${DIR:?}"/*` is allowed). It follows `cd`, and looks inside `bash -c '…'`,
+  `eval`, `ssh host '…'` and `$(…)`.
+
+The hook cuts a command the way a shell does, so what is only text is never refused: a commit message or
+a `grep` pattern that mentions `rm -rf ~`, `env` or `~/.ssh`. Neither is what shows no secret:
+
+- `ls ~/.ssh`, `test -f ~/.npmrc`, `ssh -i ~/.ssh/key`, `~/.ssh/config`, `known_hosts` and `*.pub`, or the
+  `.npmrc` of a project;
+- the names without the values (`env | cut -d= -f1`, `cut -d= -f1 .env`), a count (`grep -c TOKEN .env`),
+  an edit in place (`sed -i`), a template (`.env.example`, `.env.selfhost.example`);
+- an unsigned commit in a repository that the same command creates with `git init`: a test fixture.
 
 The hook is a script written by `ccs pack on`, so a new version of ccs does not change it by itself:
 `ccs doctor` says when it is not the one of your ccs, and `ccs pack on guard` rewrites it.
@@ -827,8 +838,8 @@ plugin (`cc-plugin-you-should-know@builtin`) off.
 `autoContinueAtUsageLimit=true` (wait for the limit to reset, then continue), `autoCompactEnabled`,
 `switchModelsOnFlag=true` (keep going on another model rather than pause), `askUserQuestionTimeout="10m"`
 (a question left unanswered goes on with what was selected) and `fileCheckpointingEnabled` (so
-`/rewind` can undo). Nobody is watching, so it **needs `guard`**: `pack on autonomous` turns it on, and
-`pack off guard` is refused while `autonomous` is on. Overnight, add `ccs caffeine on`.
+`/rewind` can undo). Nobody is watching, so `pack on autonomous` **turns `guard` on**. Overnight, add
+`ccs caffeine on`.
 
 ### bypass
 
@@ -843,24 +854,37 @@ does the approval of a plan. What `guard` refuses never gets that far. An `rm -r
 runs unasked: keep a backup. (Claude Code's own `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`
 has no effect next to the deny rules of `guard`.)
 
-A deny rule on `AskUserQuestion` removes the other
-thing that waits on you — the multiple-choice question Claude asks mid-task, which no permission
-mode covers — so Claude picks for itself and goes on. Nothing asks any more, so it **needs `guard`**, like
-`autonomous`: the deny rules and the Bash hook still refuse secrets, force pushes and wipes in that
-mode. `Shift+Tab` still switches one session back to a mode that asks.
+Two deny rules remove the other things that wait on you, which no permission mode covers: `AskUserQuestion`,
+the multiple-choice question Claude asks mid-task, and `EnterPlanMode`, with which it stops for you to
+approve a plan. Claude picks for itself and goes on; the plan mode you choose with `Shift+Tab` still works.
+Nothing asks any more, so `pack on bypass` **turns `guard` on**, like `autonomous`: the deny rules and the
+hook still refuse secrets, force pushes and wipes in that mode. `Shift+Tab` still switches one session back
+to a mode that asks.
 
 It is **never part of `pack on all`** — skipping every confirmation has to be asked for by name.
 `pack off all` does turn it off, and gives back the mode you had before.
 
+### Without guard
+
+`ccs pack off guard` turns it off even when `autonomous` or `bypass` is on, and names the ones that counted
+on it. They stay on, and turning them on again later leaves `guard` off, until `ccs pack on guard`. With
+`bypass` on and `guard` off **nothing asks and nothing is refused**: the `rm` prompt that Claude Code keeps
+in `bypassPermissions` is answered yes too. `ccs doctor` keeps a warning about it.
+
+```sh
+ccs pack on autonomous bypass && ccs pack off guard   # leave, and let it work
+```
+
 ### How it stays reversible
 
 - The first `ccs pack on <name>` records the previous value of every item in
-  `~/.claude-provider/packs-state.json`; turning it on again re-applies without re-recording.
+  `~/.claude-provider/packs-state.json`; turning it on again re-applies without re-recording, except an
+  item that a newer ccs added to the pack.
 - Files are written in place of the old one, never half-written, with the mode they had. A
   `settings.json` that is a symlink (dotfiles) stays one; so does `~/.claude-provider/config`.
 - `ccs pack off <name>` restores each value — **except one you changed since**, which is yours. A
   deny rule you already had before `guard` is never removed; neither is a hook of yours.
-- No setting belongs to two packs, so turning one off never undoes another.
+- No setting belongs to two packs, so turning one off never undoes another, in any order.
 - `ccs doctor` lists the packs that are on, warns when one has drifted, and warns when
   `bypassPermissions` runs without `guard`.
 - `ccs purge` keeps the settings — they depend on nothing ccs owns, and purging ccs should not

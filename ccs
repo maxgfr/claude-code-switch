@@ -2518,18 +2518,22 @@ ${C_BOLD}PACKS${C_RESET}
                     link, and a hook refusing any commit, PR, issue or
                     release text that still carries one
         guard       Read/Edit deny ~/.ssh, ~/.aws, ~/.gnupg, tokens and .env;
-                    a Bash hook refuses secret reads, force pushes (not
-                    --force-with-lease), curl | sh, unsigned commits, and
-                    rm -r on /, ~, ~/Documents and the like, the current
-                    folder or "\$DIR"/*. Holds in bypassPermissions too
+                    a hook on Bash and Monitor refuses secret reads, force
+                    pushes (not --force-with-lease), curl | sh, unsigned
+                    commits, and rm -r on /, ~, ~/Documents and the like, the
+                    current folder or "\$DIR"/*. Holds in bypassPermissions too
         quiet       no spinner tips, prompt or plugin suggestions
         autonomous  continue after the usage limit, a question left 10 min
-                    goes on without you; turns guard on, which then cannot be
-                    turned off before it
+                    goes on without you; turns guard on
         bypass      no permission prompts (bypassPermissions by default, and
                     a hook that says yes to the rm prompts it still shows)
-                    and no multiple-choice questions (AskUserQuestion
-                    denied); turns guard on. Never part of 'pack on all'
+                    and no question or plan that waits for you
+                    (AskUserQuestion and EnterPlanMode denied); turns guard
+                    on. Never part of 'pack on all'
+
+    'ccs pack off guard' leaves autonomous and bypass on: nothing asks and
+    nothing is refused any more. Turning them on again later does not bring
+    guard back; 'ccs pack on guard' does.
 
     Your prompts and code still reach Anthropic — that is how the model
     answers. Whether they train Claude is an account setting:
@@ -4209,7 +4213,8 @@ HOOK
 #         only the ones ccs added, never one the user already had
 #   hook  a tool matcher: ccs generates ~/.claude-provider/hooks/pack-<name>.sh
 #   event the hook's event, PreToolUse when absent
-#   needs packs turned on first, and refused off while this one is on
+#   needs packs turned on with this one. Each can still be turned off by name,
+#         and then stays off until it is asked for again
 # No path may appear in two packs: `off` of one would undo the other.
 
 PACKS_STATE_FILE="${CONFIG_DIR}/packs-state.json"
@@ -4244,7 +4249,7 @@ PACKS='{
       [["attribution", "sessionUrl"], false],
       [["includeCoAuthoredBy"], false]
     ],
-    "hook": "Bash|mcp__.*"
+    "hook": "Bash|Monitor|mcp__.*"
   },
   "guard": {
     "about": "Secrets, force pushes and wipes out of reach, even in bypassPermissions",
@@ -4260,7 +4265,7 @@ PACKS='{
         "Read(**/.env)", "Read(**/.env.*)"
       ]]
     ],
-    "hook": "Bash"
+    "hook": "Bash|Monitor"
   },
   "quiet": {
     "about": "No tips, prompt suggestions or plugin suggestions",
@@ -4289,7 +4294,7 @@ PACKS='{
       [["skipDangerousModePermissionPrompt"], true]
     ],
     "add": [
-      [["permissions", "deny"], ["AskUserQuestion"]]
+      [["permissions", "deny"], ["AskUserQuestion", "EnterPlanMode"]]
     ],
     "hook": "Bash|Monitor",
     "event": "PermissionRequest"
@@ -4348,6 +4353,27 @@ pack_hook_fresh() {
     pack_hook_text "$1" | cmp -s - "$(pack_hook_script "$1")"
 }
 
+# pack_dependents <pack> -> the packs that are on and need it
+pack_dependents() {
+    local other out=""
+    for other in $PACK_NAMES; do
+        if printf '%s' "$PACKS" | jq -e --arg o "$other" --arg n "$1" \
+                '(.[$o].needs // []) | index($n)' >/dev/null && pack_is_on "$other"; then
+            out="${out:+$out }$other"
+        fi
+    done
+    printf '%s' "$out"
+}
+
+# What the hook of a pack does can depend on a pack it needs (bypass asks for
+# guard's script only while guard is on): rewrite it when that one changes
+pack_refresh_dependents() {
+    local other
+    for other in $(pack_dependents "$1"); do
+        if [ -f "$(pack_hook_script "$other")" ]; then write_pack_hook "$other"; fi
+    done
+}
+
 # "<ok|no> <what> <current>", one line per item of the pack
 pack_report() {
     local name="$1" matcher event script attached mark="no" note=""
@@ -4361,8 +4387,8 @@ pack_report() {
     [ -n "$matcher" ] || return 0
     event=$(pack_event "$name")
     script=$(pack_hook_script "$name")
-    attached=$(pack_settings | jq -r --arg c "$script" --arg ev "$event" \
-        '[.hooks[$ev][]? | .hooks[]? | .command // ""] | any(. == $c)')
+    attached=$(pack_settings | jq -r --arg c "$script" --arg ev "$event" --arg m "$matcher" \
+        '[.hooks[$ev][]? | select(.matcher == $m) | .hooks[]? | .command // ""] | any(. == $c)')
     if [ "$attached" = "true" ] && [ -x "$script" ]; then
         if pack_hook_fresh "$name"; then mark="ok"; else note=" (not the script of this ccs)"; fi
     fi
@@ -4395,36 +4421,67 @@ pack_write_state() {
     fi
 }
 
+# What the state file says about the containers of a path (`keep`: how many of its
+# leading levels were there before; `had`: whether the list itself was). Two
+# entries can share one: `permissions.deny` is guard's and bypass's. The one
+# written first made it, so an entry that goes hands that knowledge to those
+# that stay. Without it, turning guard off before bypass left an empty list.
+# shellcheck disable=SC2016  # a jq program, not shell
+JQ_PACK_KEEP='
+    def common($a; $b): [range(0; ([$a, $b] | map(length) | min)) | select($a[:. + 1] == $b[:. + 1])] | length;
+    def inherit($from): reduce $from[] as $f (.;
+        if common(.path; $f.path) > ($f.keep // 0)
+        then .keep = ([.keep // 0, $f.keep // 0] | min) else . end
+        | if .items != null and $f.items != null and .path == $f.path and $f.had != true
+          then .had = false else . end);
+'
+
 pack_on_one() {
-    local name="$1" pk dep matcher
+    local name="$1" pk dep matcher was_on=""
     pk=$(printf '%s' "$PACKS" | jq --arg n "$name" '.[$n]')
+    if pack_is_on "$name"; then was_on=1; fi
     for dep in $(printf '%s' "$pk" | jq -r '(.needs // [])[]'); do
         if ! pack_is_on "$dep"; then
-            pack_on_one "$dep"
-            printf '    %s needs %s, so it is on too\n' "$name" "$dep"
+            if [ -n "$was_on" ]; then
+                # Applied again, not turned on: it was turned off by name since
+                printf '    %s stays off, as you left it — ccs pack on %s\n' "$dep" "$dep"
+            else
+                pack_on_one "$dep"
+                printf '    %s needs %s, so it is on too\n' "$name" "$dep"
+            fi
         elif [ -f "$(pack_hook_script "$dep")" ]; then
             # On already, maybe since an older ccs: this pack relies on what
-            # the hook refuses now. Only the script; its settings are left alone
+            # the hook refuses now. Only the hook; its settings are left alone
             write_pack_hook "$dep"
+            settings_attach_hook "$(pack_event "$dep")" "$(pack_hook_script "$dep")" "$(pack_matcher "$dep")"
         fi
     done
-    # Only the first `on` records: a second one would remember ccs's own
-    # values as the user's.
-    if ! pack_is_on "$name"; then
-        # shellcheck disable=SC2016  # jq programs, not shell
-        pack_write_state --arg n "$name" --argjson e "$(jq --argjson pk "$pk" '
+    # Only the first `on` records an item: a second one would remember ccs's own
+    # value as the user's. An item that a newer ccs added to the pack is
+    # recorded then, or `off` would leave it behind.
+    # shellcheck disable=SC2016  # jq programs, not shell
+    pack_write_state --arg n "$name" --argjson e "$(jq --argjson pk "$pk" \
+        --argjson old "$(pack_state | jq --arg n "$name" '.[$n] // {}')" "$JQ_PACK_KEEP"'
             def present($p): try (getpath($p[:-1]) | has($p[-1])) catch false;
             # How many leading levels of $p were there already: off removes the
             # containers ccs made, never an empty one the user had
             def kept($p): . as $d
                 | first(range(($p | length) - 1; -1; -1) | select(. as $i
                     | $i == 0 or (try ($d | getpath($p[:$i])) catch null) != null));
-            {set: [($pk.set // [])[] as [$p, $v]
-                    | {path: $p, value: $v, had: present($p), prev: getpath($p), keep: kept($p)}],
-             add: [($pk.add // [])[] as [$p, $items] | (getpath($p) // []) as $cur
-                    | {path: $p, had: present($p), keep: kept($p), items: [$items[] | select(. as $i | $cur | any(.[]; . == $i) | not)]}]}
+            def missing($p; $items): (getpath($p) // []) as $cur
+                | [$items[] | select(. as $i | $cur | any(.[]; . == $i) | not)];
+            . as $d
+            | ($old.set // []) as $os | ($old.add // []) as $oa | ($os + $oa) as $before
+            | {set: ([$os[] as $o | $o | .value = ([($pk.set // [])[] | select(.[0] == $o.path)] | if . == [] then $o.value else .[0][1] end)]
+                    + [($pk.set // [])[] as [$p, $v] | select(any($os[]; .path == $p) | not)
+                        | $d | {path: $p, value: $v, had: present($p), prev: getpath($p), keep: kept($p)}
+                        | inherit($before)]),
+               add: ([$oa[] as $o | $o
+                        | .items += (first(($pk.add // [])[] | select(.[0] == $o.path) | .[1]) // [] | . - $o.items | . as $new | $d | missing($o.path; $new))]
+                    + [($pk.add // [])[] as [$p, $items] | select(any($oa[]; .path == $p) | not)
+                        | $d | {path: $p, had: present($p), keep: kept($p), items: missing($p; $items)}
+                        | inherit($before)])}
         ' "$CLAUDE_SETTINGS")" '.[$n] = $e'
-    fi
     # shellcheck disable=SC2016  # a jq program, not shell
     settings_rewrite --argjson pk "$pk" '
         reduce ($pk.set // [])[] as [$p, $v] (.; setpath($p; $v))
@@ -4437,6 +4494,7 @@ pack_on_one() {
         write_pack_hook "$name"
         settings_attach_hook "$(pack_event "$name")" "$(pack_hook_script "$name")" "$matcher"
     fi
+    pack_refresh_dependents "$name"
     info "Pack ${C_BOLD}${name}${C_RESET} on — $(printf '%s' "$pk" | jq -r '.about')"
     case "$name" in
         privacy)
@@ -4457,24 +4515,26 @@ pack_on_one() {
         bypass)
             printf '    Claude no longer asks before running a command or editing a file\n'
             printf '    Nor before an rm it finds dangerous, which that mode still asks about: a hook says yes\n'
-            printf '    Nor asks you to pick an option (AskUserQuestion): it decides and goes on\n'
-            printf '    guard still refuses secrets, force pushes and wipes; Shift+Tab changes mode per session\n' ;;
+            printf '    Nor asks you to pick an option (AskUserQuestion), nor stops for you to approve a\n'
+            printf '    plan it chose to write (EnterPlanMode): it decides and goes on\n'
+            if pack_is_on guard; then
+                printf '    guard still refuses secrets, force pushes and wipes; Shift+Tab changes mode per session\n'
+            else
+                printf '    guard is off: nothing is refused either; Shift+Tab changes mode per session\n'
+            fi ;;
     esac
 }
 
 pack_off_one() {
-    local name="$1" other script
-    for other in $PACK_NAMES; do
-        [ "$other" != "$name" ] || continue
-        if pack_is_on "$other" \
-            && printf '%s' "$PACKS" | jq -e --arg o "$other" --arg n "$name" \
-                '(.[$o].needs // []) | index($n)' >/dev/null; then
-            die "$other relies on $name — run 'ccs pack off $other' first"
-        fi
-    done
+    local name="$1" dependents script
     script=$(pack_hook_script "$name")
     if ! pack_is_on "$name" && [ ! -f "$script" ]; then
-        info "Pack ${C_BOLD}${name}${C_RESET} is not on — nothing to revert"
+        if [ "$(pack_summary "$name" | cut -d' ' -f1)" = "off" ]; then
+            info "Pack ${C_BOLD}${name}${C_RESET} is not on — nothing to revert"
+        else
+            # Yours, or left by a purge, which forgets what was there before
+            info "Pack ${C_BOLD}${name}${C_RESET} was not turned on from here: some of its settings are in $(tilde "$CLAUDE_SETTINGS"), with nothing to revert them to"
+        fi
         return 0
     fi
     if [ -f "$CLAUDE_SETTINGS" ]; then
@@ -4503,8 +4563,17 @@ pack_off_one() {
     rm -f "$script"
     rmdir "$HOOKS_DIR" 2>/dev/null || true
     # shellcheck disable=SC2016  # a jq program, not shell
-    pack_write_state --arg n "$name" 'del(.[$n])'
+    pack_write_state --arg n "$name" "$JQ_PACK_KEEP"'
+        (.[$n] // {} | (.set // []) + (.add // [])) as $gone
+        | del(.[$n])
+        | map_values(.set |= map(inherit($gone)) | .add |= map(inherit($gone)))'
+    pack_refresh_dependents "$name"
     info "Pack ${C_BOLD}${name}${C_RESET} off — values you changed since were left alone"
+    # Asked for by name, so it is done. What still counted on it is said, once.
+    dependents=$(pack_dependents "$name")
+    if [ "$name" = "guard" ] && [ -n "$dependents" ]; then
+        warn "still on without guard: $dependents — nothing refuses a secret read, a force push or an rm -rf any more (ccs pack on guard)"
+    fi
 }
 
 # Every name is checked before anything is written. In the main shell, not in
@@ -4612,6 +4681,11 @@ EOF
     if [ "$state" != "on" ]; then
         printf '    Apply: %sccs pack on %s%s\n' "${C_BOLD}" "$name" "${C_RESET}"
     fi
+    if [ "$name" != "guard" ] && pack_is_on "$name" && ! pack_is_on guard; then
+        case " $(pack_dependents guard) " in
+            *" $name "*) printf '    guard is off: nothing refuses a secret read, a force push or an rm -rf\n' ;;
+        esac
+    fi
     if [ "$name" = "privacy" ]; then
         printf '    Not a local setting — model training on your chats: %s\n' "$PRIVACY_TRAINING_URL"
     fi
@@ -4665,9 +4739,6 @@ pack_hook_text() {
     cat <<'HOOK'
 set -u
 input=$(cat)
-field() {
-    printf '%s' "$input" | jq -r "$1 // empty" 2>/dev/null || printf '%s' "$input"
-}
 tool=$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null \
     || printf '%s' "$input" | sed -n 's/.*"tool_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
 HOOK
@@ -4681,7 +4752,10 @@ HOOK
 # bypassPermissions still asks about an rm it takes for dangerous, and about a
 # command it cannot parse; no allow rule and no PreToolUse hook answers that
 # prompt, a PermissionRequest hook does. guard has judged the command by then:
-# PreToolUse comes first, and what it refuses never gets here.
+# PreToolUse comes first, and what it refuses never gets here. Guard on but its
+# script gone is an accident, and the question stays with the user. Guard
+# turned off by name is a choice, and the answer is yes: a session that nobody
+# watches would otherwise wait on it for hours.
 write_bypass_hook() {
     cat <<'HOOK'
 case "$tool" in
@@ -4692,63 +4766,184 @@ esac
 mode=$(printf '%s' "$input" | jq -r '.permission_mode // empty' 2>/dev/null \
     || printf '%s' "$input" | sed -n 's/.*"permission_mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
 [ "$mode" = "bypassPermissions" ] || exit 0
+HOOK
+    if pack_is_on guard; then
+        cat <<'HOOK'
 # Without guard nothing has judged the command: leave the question to the user
 [ -x "${0%/*}/pack-guard.sh" ] || exit 0
+HOOK
+    fi
+    cat <<'HOOK'
 printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}\n'
 exit 0
 HOOK
 }
 
-write_guard_hook() {
+# Shared by the guard and no-trace hooks: what does a command line run? It is cut
+# into simple commands the way a shell reads it, so that a quoted text — a
+# commit message, the pattern of a grep — is one word and never a command.
+# `walk` then hands each one to judge_command, and each heredoc to judge_text.
+write_command_walker() {
     cat <<'HOOK'
-[ "$tool" = "Bash" ] || exit 0
-
-# A heredoc body is text — a commit message, a file being written — unless a
-# shell reads it, so it is dropped before anything is judged. Otherwise a
-# message that merely mentions "curl | sh" was refused as if it ran it.
-strip_heredocs() {
-    awk '
-        skip { t = $0; if (dash) sub(/^\t+/, "", t); if (t == delim) skip = 0; next }
+# One simple command per line: a type, then its words, separated by RS.
+#   ;  a command        d  one that reads what a download prints
+#   n  one of which only the names before a = are kept (| cut -d= -f1), or a count
+#   <  a heredoc        !  a heredoc that a shell runs
+# Inside a word: GS for a newline, FS for a > that is a redirection, $() for a
+# substitution, whose commands get lines of their own ($(curl) for a download).
+RS=$(printf '\036')
+GS=$(printf '\035')
+FS=$(printf '\034')
+split_commands() {
+    LC_ALL=C awk '
+        function add(s) { cur[lv] = cur[lv] s; has[lv] = 1 }
+        function endword() {
+            if (has[lv]) { cmd[lv] = cmd[lv] RSEP cur[lv]; n[lv]++; if (!first[lv] && cur[lv] !~ /^([A-Za-z_][A-Za-z0-9_]*=.*|sudo|command|exec|env)$/) first[lv] = cur[lv] }
+            cur[lv] = ""; has[lv] = 0
+        }
+        # sep: what ended the command
+        function endcmd(sep,   type, dl) {
+            endword()
+            if (n[lv]) {
+                type = ";"
+                if (piped[lv] && dlpipe[lv]) type = "d"
+                if (sep == "|" && names_only(L)) type = "n"
+                print type cmd[lv]
+                dl = (first[lv] ~ /^(.*\/)?(curl|wget)$/)
+                dlpipe[lv] = (sep == "|") && (dl || (piped[lv] && dlpipe[lv]))
+                piped[lv] = (sep == "|")
+            } else if (sep != "\n") { piped[lv] = 0; dlpipe[lv] = 0 }
+            reset()
+        }
+        function reset() { cmd[lv] = ""; cur[lv] = ""; has[lv] = 0; n[lv] = 0; first[lv] = "" }
+        function push(t) { st[++d] = t; if (t == "(" || t == "`") { up[d] = lv; lv = d; reset(); piped[lv] = 0; dlpipe[lv] = 0 } }
+        function pop() { if (st[d] == "(" || st[d] == "`") { endcmd(")"); lv = up[d] } d-- }
+        # Is that all the next commands of the pipe let through? A count will do too
+        function names_only(s) {
+            if (s ~ /^[ \t]*grep[ \t]+-[A-Za-z]*[cq]/) return 1
+            if (match(s, /^[ \t]*grep[ \t]+(\047[^\047]*\047|"[^"]*"|[^|;&"\047])*\|/)) s = substr(s, RLENGTH + 1)
+            return s ~ /^[ \t]*cut[ \t]+-d ?["\047]?=["\047]? +-f ?1([ \t;|&)]|$)/
+        }
+        function download(s) { return s ~ /^[ \t]*(curl|wget)[ \t]/ ? "curl" : "" }
+        # L starts with a $
+        function dollar(   i) {
+            if (substr(L, 1, 3) == "$((" && (i = index(L, "))"))) { add("$()"); L = substr(L, i + 2) }
+            else if (substr(L, 1, 2) == "$(") { L = substr(L, 3); add("$(" download(L) ")"); push("(") }
+            else if (substr(L, 1, 2) == "${") { L = substr(L, 3); add("${"); push("{") }
+            else if (substr(L, 1, 2) == "$\047" && st[d] != "\"") { L = substr(L, 3); has[lv] = 1; push("$") }
+            else { add("$"); L = substr(L, 2) }
+        }
+        function backtick() {
+            L = substr(L, 2)
+            if (st[d] == "`") pop()
+            else { add("$(" download(L) ")"); push("`") }
+        }
+        # upto(re): what comes before the next character of re goes into the word
+        function upto(re) {
+            if (!match(L, re)) { if (L != "") add(L); L = ""; return "" }
+            if (RSTART > 1) { add(substr(L, 1, RSTART - 1)); L = substr(L, RSTART) }
+            return substr(L, 1, 1)
+        }
+        function heredoc(   h, text) {
+            match(L, /^<<-?[ \t]*("[^"]*"|\047[^\047]*\047|[^ \t;&|<>()]+)/)
+            h = substr(L, 1, RLENGTH); L = substr(L, RLENGTH + 1)
+            endword()
+            text = cmd[lv]; gsub(RSEP, " ", text)
+            nh++
+            dash[nh] = (h ~ /^<<-/)
+            sub(/^<<-?[ \t]*/, "", h); gsub(/["\047\\]/, "", h)
+            delim[nh] = h
+            shell[nh] = (text ~ /(^|[ \t])([^ \t]*\/)?(ba|z|da|k)?sh([ \t]+(-[^ \t]*|pipefail))*[ \t]*$/)
+        }
+        BEGIN { RSEP = "\036"; NL = "\035"; RD = "\034"; d = 0; lv = 0; nh = 0; ih = 0; body = "" }
+        { gsub(/[\034\035\036]/, " ") }
+        ih {
+            t = $0; if (dash[ih]) sub(/^\t+/, "", t)
+            if (t != delim[ih]) { body = body $0 NL; next }
+            print (shell[ih] ? "!" : "<") RSEP body
+            body = ""
+            if (ih == nh) { ih = 0; nh = 0 } else ih++
+            next
+        }
         {
-            print
-            if (match($0, /<<-?[[:space:]]*["\047]?[A-Za-z_][A-Za-z0-9_]*["\047]?/) \
-                && substr($0, RSTART - 1, 1) != "<") {
-                h = substr($0, RSTART, RLENGTH)
-                dash = (h ~ /^<<-/)
-                gsub(/^<<-?[[:space:]]*|["\047]/, "", h)
-                pre = substr($0, 1, RSTART - 1)
-                if (pre !~ /(^|[;&|(`[:space:]])(sudo[[:space:]]+)?([^;&|(`[:space:]]*\/)?(ba|z|da|k)?sh([[:space:]]+(-[^[:space:]]*|pipefail))*[[:space:]]*$/) {
-                    delim = h; skip = 1
+            L = $0; more = 0
+            while (L != "") {
+                t = st[d]
+                if (d && t == "\047") {
+                    has[lv] = 1
+                    if (upto("\047") != "") { L = substr(L, 2); d-- }
+                } else if (d && t == "$") {
+                    c = upto("[\\\\\047]")
+                    if (c == "\\") { add(substr(L, 1, 2)); L = substr(L, 3) }
+                    else if (c != "") { L = substr(L, 2); d-- }
+                } else if (d && t == "\"") {
+                    has[lv] = 1
+                    c = upto("[\"\\\\$`]")
+                    if (c == "\"") { L = substr(L, 2); d-- }
+                    else if (c == "\\") {
+                        if (L == "\\") more = 1
+                        else if (substr(L, 2, 1) ~ /["\\$`]/) add(substr(L, 2, 1))
+                        else add(substr(L, 1, 2))
+                        L = substr(L, 3)
+                    }
+                    else if (c == "$") dollar()
+                    else if (c == "`") backtick()
+                } else if (d && t == "{") {
+                    c = upto("[}\"\047\\\\$`]")
+                    if (c == "}") { add("}"); L = substr(L, 2); d-- }
+                    else if (c == "\"") { L = substr(L, 2); push("\"") }
+                    else if (c == "\047") { L = substr(L, 2); if (st[d - 1] == "\"") add(c); else push(c) }
+                    else if (c == "\\") { add(substr(L, 2, 1)); L = substr(L, 3) }
+                    else if (c == "$") dollar()
+                    else if (c == "`") backtick()
+                } else {
+                    c = upto("[ \t\r\"\047\\\\$`();&|<>#]")
+                    if (c == "") break
+                    if (c == " " || c == "\t" || c == "\r") { endword(); L = substr(L, 2) }
+                    else if (c == "#") { if (has[lv]) { add(c); L = substr(L, 2) } else L = "" }
+                    else if (c == "\"" || c == "\047") { has[lv] = 1; L = substr(L, 2); push(c) }
+                    else if (c == "\\") { if (L == "\\") more = 1; else add(substr(L, 2, 1)); L = substr(L, 3) }
+                    else if (c == "$") dollar()
+                    else if (c == "`") backtick()
+                    else if (c == "(") {
+                        L = substr(L, 2)
+                        if (cur[lv] ~ /[<=\034]$/) add("(" download(L) ")")
+                        else endcmd("(")
+                        push("(")
+                    }
+                    else if (c == ")") { L = substr(L, 2); if (t == "(" && d) pop(); else endcmd(")") }
+                    else if (c == "<") {
+                        if (L ~ /^<<</) { endword(); add("<<<"); endword(); L = substr(L, 4) }
+                        else if (L ~ /^<<-?[ \t]*[^ \t;&|<>()]/) heredoc()
+                        else { add("<"); L = substr(L, 2) }
+                    }
+                    else if (c == ">") { add(RD); L = substr(L, 2); if (L ~ /^[|&]/) { add(substr(L, 1, 1)); L = substr(L, 2) } }
+                    else if (c == "&" && L ~ /^&>/) { add("&"); L = substr(L, 2) }
+                    else if (c == "&" && cur[lv] ~ /<$/) { add("&"); L = substr(L, 2) }
+                    else {
+                        s = (L ~ /^\|[^|]/ || L == "|") ? "|" : c c
+                        L = substr(L, (L ~ /^(&&|\|\||\|&|;;)/) ? 3 : 2)
+                        endcmd(s)
+                    }
                 }
             }
+            if (!more) { if (d && st[d] !~ /^[(`]$/) add(NL); else endcmd("\n") }
+            if (nh) ih = 1
+        }
+        END {
+            if (ih) print (shell[ih] ? "!" : "<") RSEP body
+            if (d) exit 3
+            endcmd("\n")
         }'
 }
-raw=$(field '.tool_input.command')
-# No awk is no reason to judge nothing: fall back to the whole command
-cmd=$(printf '%s\n' "$raw" | strip_heredocs) || cmd=$raw
 
-block() {
-    printf 'ccs guard: blocked — %s. If it is really needed, ask the user to run it themselves.\n' "$1" >&2
-    exit 2
+# The same lines without a parser: no quotes, every separator is one. For a
+# command whose quotes do not close, and for a machine without awk or jq.
+# shellcheck disable=SC2020
+split_flat() {
+    sed -e 's/$/ /' | tr -d "\"'\\\\" | tr ';&|()`>' '\n\n\n\n\n\n\034' \
+        | sed -e "s/[[:space:]]\\{1,\\}/$RS/g" -e "s/$RS\$//" -e "s/^$RS//" -e '/^$/d' -e "s/^/;$RS/"
 }
-
-# Where a program name starts a command: line start, a separator, $( or a
-# backtick, or sh -c "…". Not after a word, so a message quoting one is text.
-AT_CMD="(^|[;&|(\`]|-c[[:space:]]+[\"'])[[:space:]]*(sudo[[:space:]]+)?"
-
-# Credential stores, wherever the command names them
-if printf '%s' "$cmd" | grep -Eq '(^|[^A-Za-z0-9_.-])\.(ssh|aws|gnupg|kube)(/|[[:space:]]|$)|\.docker/config\.json|\.config/(gh|gcloud)/|\.(netrc|npmrc|pypirc)([^A-Za-z0-9_-]|$)|\.claude/\.credentials\.json'; then
-    block "it touches a credential store (~/.ssh, ~/.aws, ~/.gnupg, a registry or cloud token)"
-fi
-if printf '%s' "$cmd" | grep -Eq "${AT_CMD}security[[:space:]]+(find-(generic|internet)-password|dump-keychain|export)"; then
-    block "it reads the macOS keychain"
-fi
-if printf '%s' "$cmd" | grep -Eq "${AT_CMD}(curl|wget)[[:space:]][^|]*\\|[[:space:]]*(sudo[[:space:]]+)?(ba|z|da|k)?sh([^A-Za-z0-9_.-]|\$)"; then
-    block "it pipes a download straight into a shell"
-fi
-if printf '%s' "$cmd" | grep -Eq -- '--no-gpg-sign|(commit|tag)\.gpg[sS]ign[[:space:]=]+(false|0|no|off)'; then
-    block "it turns commit signing off"
-fi
 
 # The folder the session is in, and the one the command has cd'd to so far
 # (empty: not known)
@@ -4790,6 +4985,253 @@ full_path() {
     done
 }
 
+# Where a cd leaves the rest of the command
+check_cd() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -?*) shift ;;
+            *) break ;;
+        esac
+    done
+    if full_path "${1:-~}"; then here=${path:-/}; else here=""; fi
+}
+
+# walk <command> — $(pwd) and the root of the repository are the current folder
+# as far as a path goes
+depth=0
+walk() {
+    local text lines line
+    [ "$depth" -lt 6 ] || return 0
+    depth=$((depth + 1))
+    text=$(printf '%s\n' "$1" \
+        | sed -e 's/\$(pwd)/$PWD/g' -e 's/\$(git rev-parse --show-toplevel)/$PWD/g' -e 's/`pwd`/$PWD/g')
+    lines=""
+    if [ -z "$parsed" ] || ! lines=$(printf '%s\n' "$text" | split_commands 2>/dev/null); then
+        lines=$(printf '%s\n' "$text" | split_flat)
+        judge_flat "$text"
+    fi
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        kind=${line%%"$RS"*}
+        line=${line#*"$RS"}
+        case "$kind" in
+            '<') judge_text "$(printf '%s' "$line" | tr '\035' '\n')" ;;
+            '!') walk "$(printf '%s' "$line" | tr '\035' '\n')" ;;
+            *) walk_command "$line" ;;
+        esac
+    done <<EOF
+$lines
+EOF
+    depth=$((depth - 1))
+}
+
+# What runs is the word after a keyword, an assignment or a wrapper and its
+# options, and inside the string of sh -c, of eval and of ssh
+walk_command() {
+    local old_ifs="$IFS" inline saved_here saved_cwd
+    IFS=$RS
+    # shellcheck disable=SC2086  # one word per field, globbing is off
+    set -- $1
+    IFS=$old_ifs
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            then|do|else|elif|if|while|until|'!'|'{'|'}') shift ;;
+            [A-Za-z_]*=*)
+                case "${1%%=*}" in *[!A-Za-z0-9_]*) break ;; esac
+                shift ;;
+            sudo|doas|command|exec|time|timeout|gtimeout|nice|nohup|xargs|env|*/env|*/sudo)
+                case "$1" in
+                    env|*/env) case "${2:-$FS}" in *"$FS"*) break ;; esac ;;
+                esac
+                shift
+                while [ $# -gt 0 ]; do
+                    case "$1" in
+                        -u|-g|-I) shift; [ $# -eq 0 ] || shift ;;
+                        -*|[0-9]*|'{}') shift ;;
+                        *) break ;;
+                    esac
+                done ;;
+            eval)
+                shift
+                judge_shell "$@"
+                walk "$(printf '%s' "$*" | tr '\035\034' '\n>')"
+                return 0 ;;
+            sh|bash|zsh|dash|ksh|*/sh|*/bash|*/zsh|*/dash|*/ksh)
+                shift
+                judge_shell "$@"
+                inline=""
+                while [ $# -gt 0 ]; do
+                    case "$1" in
+                        --*) shift ;;
+                        -*c*) inline=1; shift ;;
+                        -*o) shift; [ $# -eq 0 ] || shift ;;
+                        -*) shift ;;
+                        *) break ;;
+                    esac
+                done
+                # A script file: its arguments are not commands
+                [ -n "$inline" ] && [ $# -gt 0 ] || return 0
+                # Without a parser the words of the string are the ones that follow
+                if [ -n "$parsed" ]; then
+                    walk "$(printf '%s' "$1" | tr '\035' '\n')"
+                    return 0
+                fi ;;
+            *) break ;;
+        esac
+    done
+    [ $# -gt 0 ] || return 0
+    case "${1##*/}" in
+        cd|pushd)
+            judge_command "$@"
+            shift
+            check_cd "$@"
+            return 0 ;;
+        ssh)
+            judge_command "$@"
+            shift
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    -[BbcDEeFIiJLlmOopQRSWw]) shift; [ $# -eq 0 ] || shift ;;
+                    -*) shift ;;
+                    *) break ;;
+                esac
+            done
+            [ $# -gt 1 ] || return 0
+            shift
+            # Another machine: its folders are not known here
+            saved_here=$here saved_cwd=$cwd here="" cwd=""
+            walk "$(printf '%s' "$*" | tr '\035\034' '\n>')"
+            here=$saved_here cwd=$saved_cwd
+            return 0 ;;
+    esac
+    judge_command "$@"
+    # find -exec sh -c '…', parallel, watch: the string runs here. Not in a
+    # container, which has folders of its own, and not in a text
+    case "${1##*/}" in
+        docker|podman|kubectl|echo|printf|git|gh|glab|grep|egrep|rg) return 0 ;;
+    esac
+    [ -n "$parsed" ] || return 0
+    while [ $# -gt 2 ]; do
+        case "$1 $2" in
+            'sh -'*c|'bash -'*c|'zsh -'*c|*/'sh -'*c|*/'bash -'*c|*/'zsh -'*c)
+                walk "$(printf '%s' "$3" | tr '\035' '\n')"
+                return 0 ;;
+        esac
+        shift
+    done
+}
+
+if raw=$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null); then
+    parsed=1
+else
+    raw=$input
+    parsed=""
+fi
+set -f
+HOOK
+}
+
+write_guard_hook() {
+    write_command_walker
+    cat <<'HOOK'
+case "$tool" in
+    Bash|Monitor) ;;
+    *) exit 0 ;;
+esac
+
+block() {
+    printf 'ccs guard: blocked — %s. If it is really needed, ask the user to run it themselves.\n' "$1" >&2
+    exit 2
+}
+
+judge_text() { :; }
+
+# secret_store <word> — is it a path in a store of credentials? They are in a
+# home directory: the .npmrc of a project is a file like any other. $2: also
+# say yes to what holds no secret (ssh config, known hosts, public keys).
+secret_store() {
+    local p="$1" rel
+    case "$p" in
+        *.ssh*|*.aws*|*.gnupg*|*.kube*|*.docker/config.json*|*.config/gh*|*.config/gcloud*|*.netrc*|*.npmrc*|*.pypirc*|*.credentials.json*) ;;
+        *) return 1 ;;
+    esac
+    p=${p#@}; p=${p#'<'}
+    # shellcheck disable=SC2088  # literal, as typed
+    case "$p" in
+        -[A-Za-z]'~/'*|-[A-Za-z]/*|-[A-Za-z]'$HOME/'*) p=${p#-?} ;;
+        *=*) p=${p#*=}; p=${p#@} ;;
+    esac
+    if full_path "$p"; then
+        case "$path" in
+            "$HOME"/*) rel=${path#"$HOME"/} ;;
+            /Users/*/*|/home/*/*) rel=${path#/*/*/} ;;
+            /root/*) rel=${path#/root/} ;;
+            *) return 1 ;;
+        esac
+    else
+        # "$H/.ssh/id_rsa", or .ssh/id_rsa in a folder that is not known
+        case "$p" in
+            .ssh/*|.aws/*|.gnupg/*|.kube/*) rel=$p ;;
+            '$'*/.ssh/*|'$'*/.aws/*|'$'*/.gnupg/*|'$'*/.kube/*|'~'*/.ssh/*|'~'*/.aws/*|'~'*/.gnupg/*)
+                rel=.${p#*/.} ;;
+            *) return 1 ;;
+        esac
+    fi
+    case "$rel" in
+        .ssh/config|.ssh/known_hosts*|.ssh/authorized_keys|.ssh/*.pub) [ -n "${2:-}" ] ;;
+        .ssh|.ssh/*|.aws|.aws/*|.gnupg|.gnupg/*|.kube|.kube/*|.docker/config.json*|.config/gh|.config/gh/*|.config/gcloud|.config/gcloud/*) return 0 ;;
+        .netrc*|.npmrc*|.pypirc*|.claude/.credentials.json*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+STORE="it touches a credential store (~/.ssh, ~/.aws, ~/.gnupg, a registry or cloud token)"
+IN_CODE='(~|\$HOME|\$\{HOME\}|/Users/[^/[:space:]]+|/home/[^/[:space:]]+|/root)/\.(ssh|aws|gnupg|kube)/|(^|[^A-Za-z0-9_./-])\.(ssh/id_|aws/credentials)|(~|\$HOME|\$\{HOME\}|/Users/[^/[:space:]]+|/home/[^/[:space:]]+|/root)/\.(netrc|npmrc|pypirc|docker/config\.json|config/gh/|config/gcloud/|claude/\.credentials\.json)'
+
+# check_store <program> <its words>: naming a store is not reading it. ls, test
+# and the like show no content, a commit message is text, and ssh -i uses a key.
+check_store() {
+    local prog="$1" a skip="" out="" text=""
+    shift
+    case "$prog" in
+        ls|test|'['|'[['|stat|du|mkdir|chmod|chown|touch|export|echo|printf|which|type|file|realpath|readlink|basename|dirname|ssh-add|ssh-keygen|ssh-copy-id|gpg|gpg2|gpgconf|gpg-connect-agent)
+            text=1 ;;
+        find)
+            text=1
+            for a; do case "$a" in -exec*|-ok*) text="" ;; esac; done ;;
+        git)
+            text=1
+            for a; do case "$a" in add|hash-object|--no-index) text="" ;; esac; done ;;
+        gh|glab)
+            for a; do case "$a" in pr|issue|release|mr) text=1 ;; esac; done ;;
+        python*|node|ruby|perl|php|osascript|deno|bun)
+            # The program is an argument: look for the path in its text
+            for a; do
+                case "$a" in *.ssh*|*.aws*|*.gnupg*|*.kube*|*rc*|*.json*|*.config*) ;; *) continue ;; esac
+                if printf '%s' "$a" | tr '\035' '\n' | grep -Eq "$IN_CODE"; then block "$STORE"; fi
+            done ;;
+    esac
+    for a; do
+        # What a command writes to a store counts, whatever the command
+        if [ -n "$out" ]; then
+            out=""
+            if secret_store "$a" all; then block "$STORE"; fi
+            continue
+        fi
+        case "$a" in
+            *"$FS") out=1; continue ;;
+            *"$FS"*) if secret_store "${a##*"$FS"}" all; then block "$STORE"; fi; a=${a%%"$FS"*} ;;
+        esac
+        [ -z "$text" ] || continue
+        if [ -n "$skip" ]; then skip=""; continue; fi
+        case "$prog:$a" in
+            ssh:-[iF]|scp:-[iF]|sftp:-[iF]|*:--kubeconfig) skip=1; continue ;;
+            ssh:-[iF]*|scp:-[iF]*|sftp:-[iF]*|*:--kubeconfig=*) continue ;;
+        esac
+        if secret_store "$a"; then block "$STORE"; fi
+    done
+}
+
 # rm -r on /, a folder at its top, the home directory or one of its main
 # folders, the folder the session is in or one above it
 check_rm() {
@@ -4804,7 +5246,8 @@ check_rm() {
     [ -n "$rec" ] || return 0
     for a; do
         case "$a" in
-            -*|*'${'*) ;;
+            ''|-*|*"$FS"*) continue ;;
+            *'${'*) ;;
             *'{'*,*'}'*)
                 # ~/{Documents,Desktop}: one target per word of the braces
                 var=${a#*'{'}
@@ -4814,7 +5257,6 @@ check_rm() {
                 done
                 continue ;;
         esac
-        case "$a" in -*) continue ;; esac
         if full_path "$a"; then
             case "$path" in
                 ''|"$HOME"|"$HOME"/[Dd]ocuments|"$HOME"/[Dd]esktop|"$HOME"/[Dd]ownloads|"$HOME"/[Ll]ibrary|"$HOME"/[Pp]ictures|"$HOME"/[Mm]ovies|"$HOME"/[Mm]usic|"$HOME"/[Vv]ideos)
@@ -4844,21 +5286,27 @@ check_rm() {
     done
 }
 
-# Where a cd leaves the rest of the command
-check_cd() {
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            -?*) shift ;;
-            *) break ;;
-        esac
-    done
-    if full_path "${1:-~}"; then here=${path:-/}; else here=""; fi
-}
-
 # git push that rewrites the remote: --force, -f, --mirror, +refspec.
 # --force-with-lease and --force-if-includes are the safe forms, and allowed.
+# Unsigned commits too, but not in a repository that this command creates: a
+# fixture is thrown away.
+fresh=""
 check_git() {
-    local a
+    local a prev=""
+    for a; do
+        case "$prev$a" in
+            --no-gpg-sign|*[Gg][Pp][Gg][Ss][Ii][Gg][Nn]=false|*[Gg][Pp][Gg][Ss][Ii][Gg][Nn]=0|*[Gg][Pp][Gg][Ss][Ii][Gg][Nn]=no|*[Gg][Pp][Gg][Ss][Ii][Gg][Nn]=off)
+                case "$a" in
+                    *[[:space:]]*|*"$GS"*) ;;
+                    *) [ -n "$fresh" ] || block "it turns commit signing off" ;;
+                esac ;;
+        esac
+        # git config commit.gpgsign false
+        case "$a" in
+            commit.gpg[Ss]ign|tag.gpg[Ss]ign) prev="$a=" ;;
+            *) prev="" ;;
+        esac
+    done
     while [ $# -gt 0 ]; do
         case "$1" in
             -C|-c) shift; [ $# -gt 0 ] && shift ;;
@@ -4866,6 +5314,7 @@ check_git() {
             *) break ;;
         esac
     done
+    if [ "${1:-}" = "init" ]; then fresh=1; fi
     [ "${1:-}" = "push" ] || return 0
     shift
     for a; do
@@ -4880,119 +5329,223 @@ check_git() {
 }
 
 # Reading a .env file prints its secrets into the conversation. Templates
-# are fine, and so is a redirect target (cat .env.example > .env).
+# are fine, and so are a redirect target (cat .env.example > .env), the names
+# without the values, a count, and an edit in place.
 check_env_read() {
-    local a skip=""
+    local prog="$1" a skip="" script="" names=""
+    shift
+    # The first plain argument of these is a pattern or a program, not a file
+    case "$prog" in
+        grep|egrep|fgrep|rg|awk|gawk|sed|jq) script=1 ;;
+        cut) names=1 ;;
+    esac
+    for a; do
+        case "$prog:$a" in
+            *grep:--count|*grep:--quiet|*grep:--files-with-matches|rg:--count|rg:--quiet|rg:--files-with-matches) return 0 ;;
+            *grep:--*|rg:--*|sed:--*) ;;
+            *grep:-*[cqlL]*|rg:-*[cql]*) return 0 ;;
+            sed:-*i*) return 0 ;;
+        esac
+        case "$prog:$a" in
+            *grep:-e|*grep:-f|rg:-e|rg:-f|sed:-e|sed:-f|awk:-f|*grep:--regexp=*|sed:--expression=*) script="" ;;
+            cut:-d=|cut:=|cut:-f1|cut:-d|cut:-f|cut:1) ;;
+            cut:-*) names="" ;;
+        esac
+    done
+    if [ -n "$names" ]; then
+        case " $* " in *" -d= "*|*" -d = "*) return 0 ;; esac
+    fi
     for a; do
         if [ -n "$skip" ]; then skip=""; continue; fi
         case "$a" in
-            '>'|'>>'|'1>'|'2>'|'&>') skip=1; continue ;;
-            '>'*|*'>'*) continue ;;
+            *"$FS") skip=1; continue ;;
+            *"$FS"*) continue ;;
+            -e|-f|-A|-B|-C|-m|--arg)
+                case "$prog" in *grep|rg|sed|awk|jq) skip=1 ;; esac
+                continue ;;
+            -*) continue ;;
         esac
+        if [ -n "$script" ]; then script=""; continue; fi
+        a=${a#'<'}
         case "${a##*/}" in
-            .env.example|.env.sample|.env.template|.env.dist|.env.defaults) ;;
-            .env|.env.*) block "it prints $a into the conversation" ;;
+            .env*.example|.env*.sample|.env*.template|.env*.dist|.env*.defaults|.env.d.ts) ;;
+            .env|.env.*|'.env*') block "it prints $a into the conversation (names only: cut -d= -f1 $a)" ;;
         esac
     done
 }
 
-set -f
-# One segment per simple command: every separator becomes a newline. $(pwd) and
-# the root of the repository are the current folder as far as an rm goes. A
-# line that ends in a backslash goes on; any other backslash (\rm) is dropped.
-# shellcheck disable=SC2020
-while IFS= read -r seg; do
-    # shellcheck disable=SC2086  # word splitting is the point, globbing is off
-    set -- $seg
-    # What runs is the word after a keyword, an assignment or a wrapper and its
-    # options, and inside the string of sh -c
+# judge_shell <words after sh>: does it run what a download prints?
+judge_shell() {
+    local a
+    case "$*" in
+        *'(curl)'*)
+            for a; do
+                case "$a" in '$(curl)'*|'<(curl)'*) block "it pipes a download straight into a shell" ;; esac
+            done ;;
+    esac
+    [ "$kind" = "d" ] || return 0
+    # sh reads the download when it is given no script, or told to with -s
     while [ $# -gt 0 ]; do
         case "$1" in
-            then|do|else|elif|if|while|until|'!'|'{'|*=*) shift ;;
-            sudo|doas|command|exec|time|timeout|gtimeout|nice|nohup|xargs|eval|env)
-                [ "$1" != "env" ] || [ $# -gt 1 ] || break
-                shift
-                while [ $# -gt 0 ]; do
-                    case "$1" in
-                        -u|-g|-I) shift; [ $# -eq 0 ] || shift ;;
-                        -*|[0-9]*|'{}') shift ;;
-                        *) break ;;
-                    esac
-                done ;;
-            sh|bash|zsh|dash|ksh|*/sh|*/bash|*/zsh|*/dash|*/ksh)
-                shift
-                inline=""
-                while [ $# -gt 0 ]; do
-                    case "$1" in
-                        --*) shift ;;
-                        -*c*) inline=1; shift ;;
-                        -*o) shift; [ $# -eq 0 ] || shift ;;
-                        -*) shift ;;
-                        *) break ;;
-                    esac
-                done
-                # A script file: its arguments are not commands
-                [ -n "$inline" ] || set -- ;;
-            *) break ;;
+            --*) shift ;;
+            -*s*) break ;;
+            -*c*) return 0 ;;
+            -*o) shift; [ $# -eq 0 ] || shift ;;
+            -|/dev/stdin) break ;;
+            -*|*"$FS"*) shift ;;
+            *) return 0 ;;
         esac
     done
-    [ $# -gt 0 ] || continue
-    prog=${1##*/}
+    block "it pipes a download straight into a shell"
+}
+
+judge_command() {
+    local prog="${1##*/}" a skip
+    # A path where a program should be is a piece of code cut in two
+    if secret_store "$1"; then block "$STORE"; fi
     shift
+    check_store "$prog" "$@"
     case "$prog" in
         rm) check_rm "$@" ;;
-        cd|pushd) check_cd "$@" ;;
         git) check_git "$@" ;;
+        .|source) judge_shell "$@" ;;
+        security)
+            case "${1:-}" in
+                find-generic-password|find-internet-password|dump-keychain|export) block "it reads the macOS keychain" ;;
+            esac ;;
         env|printenv)
-            [ $# -gt 0 ] || block "$prog prints every environment variable, tokens included" ;;
-        cat|less|more|head|tail|bat|nl|strings|xxd|od|hexdump|base64|grep|egrep|rg|awk|sed|cut|sort|uniq|jq|diff)
-            check_env_read "$@" ;;
+            [ "$kind" != "n" ] || return 0
+            skip=""
+            for a; do
+                if [ -n "$skip" ]; then skip=""; continue; fi
+                case "$a" in
+                    "$FS"*|"1$FS"*) return 0 ;;
+                    *"$FS") skip=1 ;;
+                    -*|*"$FS"*) ;;
+                    *) return 0 ;;
+                esac
+            done
+            block "$prog prints every environment variable, tokens included (names only: $prog | cut -d= -f1)" ;;
+        cat|less|more|head|tail|bat|nl|strings|xxd|od|hexdump|base64|grep|egrep|fgrep|rg|awk|gawk|sed|cut|sort|uniq|jq|diff)
+            check_env_read "$prog" "$@" ;;
     esac
-done <<EOF
-$(printf '%s\n' "$cmd" | sed -e ':a' -e '$!{' -e '/\\$/{' -e 'N' -e 's/\\\n/ /' -e 'ta' -e '}' -e '}' | tr -d "\"'\\\\" \
-    | sed -e 's/\$(pwd)/$PWD/g' -e 's/\$(git rev-parse --show-toplevel)/$PWD/g' -e 's/`pwd`/$PWD/g' \
-    | tr ';&|()`' '\n\n\n\n\n\n')
-EOF
+}
+
+# Without the parser nothing says what a pipe carries
+judge_flat() {
+    if printf '%s' "$1" | grep -Eq '(curl|wget)[[:space:]][^|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z|da|k)?sh([^A-Za-z0-9_.-]|$)'; then
+        block "it pipes a download straight into a shell"
+    fi
+}
+
+kind=";"
+walk "$raw"
 exit 0
 HOOK
 }
 
 write_no_trace_hook() {
+    write_command_walker
     cat <<'HOOK'
 # What an attribution looks like, in any of the forms Claude Code writes
 PATTERN='Co-Authored-By:[[:space:]]*Claude|noreply@anthropic\.com|Generated with \[?Claude|claude\.com/claude-code|claude\.ai/code|Claude-Session:'
 
+# What the command publishes, and whether it publishes at all. A search for one
+# of those strings (grep, git log) next to a `gh pr list` is neither.
+message=""
+publishes=""
+nl='
+'
+judge_text() { message="$message$nl$1"; }
+judge_shell() { :; }
+judge_flat() { :; }
+
+# add_file <name>: a message can come from a file. ~ and the cd's before it count
+add_file() {
+    [ -n "$1" ] || return 0
+    if full_path "$1" && [ -f "$path" ]; then
+        message="$message$nl$(head -c 200000 "$path")"
+    fi
+}
+
+add_words() {
+    local a prev=""
+    for a; do
+        case "$prev" in
+            -F|-f|--file|--body-file|--notes-file|--input|--field)
+                case "$a" in
+                    *=@*) add_file "${a#*=@}" ;;
+                    *) add_file "$a" ;;
+                esac ;;
+        esac
+        case "$a" in
+            --file=*|--body-file=*|--notes-file=*|--input=*) add_file "${a#*=}" ;;
+            -F?*) add_file "${a#-F}" ;;
+        esac
+        prev=$a
+        message="$message$nl$a"
+    done
+}
+
+judge_command() {
+    local prog="${1##*/}" a sub act
+    shift
+    case "$prog" in
+        # They read
+        grep|egrep|fgrep|rg|ag|awk|gawk|jq|ls|diff|wc) return 0 ;;
+        git)
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    -C|-c) shift; [ $# -gt 0 ] && shift ;;
+                    -*) shift ;;
+                    *) break ;;
+                esac
+            done
+            case "${1:-}" in
+                commit|tag|notes|merge) publishes=1 ;;
+                *) return 0 ;;
+            esac ;;
+        gh|glab)
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    -R|--repo|--hostname) shift; [ $# -gt 0 ] && shift ;;
+                    -*) shift ;;
+                    *) break ;;
+                esac
+            done
+            sub=${1:-} act=${2:-}
+            case "$sub" in
+                pr|issue|release|gist|repo|discussion|mr)
+                    case "$act" in
+                        create|new|edit|update|comment|note|review|merge|close|reopen|upload) publishes=1 ;;
+                        *) return 0 ;;
+                    esac ;;
+                api)
+                    act=""
+                    for a; do
+                        case "$a" in -f*|-F*|--field*|--raw-field*|--input*|-X*|--method*) act=1 ;; esac
+                    done
+                    [ -n "$act" ] || return 0
+                    publishes=1 ;;
+                *) return 0 ;;
+            esac ;;
+    esac
+    add_words "$@"
+}
+
 case "$tool" in
-    Bash)
-        cmd=$(field '.tool_input.command')
-        # Only what publishes: commit, tag and notes messages, and gh/glab
-        printf '%s' "$cmd" | grep -Eq '(^|[^A-Za-z0-9_-])(git[[:space:]].*(commit|tag|notes|merge)([[:space:]]|$)|(gh|glab)[[:space:]]+(pr|issue|release|api|gist|repo|discussion|mr))' \
-            || exit 0
-        text=$cmd
-        # ... and the files those messages are read from (-F, --file, --body-file)
-        set -f
-        # shellcheck disable=SC2046  # word splitting is the point, globbing is off
-        set -- $(printf '%s' "$cmd" | tr -d "\"'")
-        while [ $# -gt 0 ]; do
-            f=""
-            case "$1" in
-                -F|--file|--body-file|--notes-file) shift; f="${1:-}" ;;
-                --file=*|--body-file=*|--notes-file=*) f="${1#*=}" ;;
-            esac
-            if [ -n "$f" ] && [ -f "$f" ]; then
-                text="$text
-$(head -c 200000 "$f")"
-            fi
-            [ $# -gt 0 ] && shift
-        done
-        ;;
+    Bash|Monitor)
+        kind=";"
+        walk "$raw"
+        [ -n "$publishes" ] || exit 0
+        message=$(printf '%s' "$message" | tr '\035' '\n') ;;
     mcp__*)
-        text=$(printf '%s' "$input" | jq -c '.tool_input' 2>/dev/null || printf '%s' "$input") ;;
+        message=$(printf '%s' "$input" | jq -c '.tool_input' 2>/dev/null || printf '%s' "$input") ;;
     *)
         exit 0 ;;
 esac
 
-match=$(printf '%s' "$text" | grep -Eio "$PATTERN" | head -n 1)
+match=$(printf '%s' "$message" | grep -Eio "$PATTERN" | head -n 1)
 if [ -n "$match" ]; then
     printf 'ccs no-trace: blocked — "%s" would publish a Claude Code attribution. Remove it and try again: nothing this user publishes names Claude Code.\n' "$match" >&2
     exit 2
